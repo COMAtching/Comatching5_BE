@@ -1,0 +1,23 @@
+# 검증기 자체의 테스트. Codex 를 부르지 않는다.
+#
+# 검증은 여기서 돌지 않는다. 공개 저장소의 Actions 에 Codex 구독 로그인을 넣지 않기 위해
+# 관리자 Mac 에서 돌고, 결과만 상태 체크로 올라온다(tools/ai-review/README.md).
+name: ai-review-test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/ai-review/**'
+      - '.github/workflows/ai-review-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: AI 검증기 테스트
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tools/ai-review/tests -v

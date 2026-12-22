@@ -89,6 +89,7 @@ MemberDummyDataInitializer.java
 /scripts
 /tools/*
 !/tools/perf/
+!/tools/ai-review/
 !/tools/bank-transaction-probe/
 !/tools/bank-transaction-probe/scripts/
 
