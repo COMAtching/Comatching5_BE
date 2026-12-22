@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 이 Mac 에서 2분마다 새 PR 을 확인하도록 등록한다. 제거: ./install.sh --uninstall
 #
-# 작업 중인 저장소와 섞이지 않게 전용 클론을 쓴다. 검증기와 기준은 항상 origin/main 의
-# 것을 쓰므로, PR 이 자기 자신을 검사하는 규칙을 바꿀 수 없다.
+# 작업 중인 저장소와 섞이지 않게 전용 클론을 쓰고, 설치할 때의 origin/main 에 고정한다.
+# 검증기는 이 Mac 의 로그인 권한으로 돈다. main 을 자동으로 따라가면 main 에 머지할 수 있는
+# 누구나 이 Mac 에서 코드를 실행할 수 있다. 검증기가 바뀌면 내용을 확인하고 다시 설치한다.
 set -euo pipefail
 
 LABEL=com.comatching.ai-review
@@ -25,14 +26,16 @@ gh auth status > /dev/null || { echo "먼저 gh auth login 을 실행한다"; ex
 
 mkdir -p "$BASE" "$(dirname "$PLIST")"
 [ -d "$BASE/repo/.git" ] || git clone -q "$REPO" "$BASE/repo"
+git -C "$BASE/repo" fetch -q origin main
+git -C "$BASE/repo" reset -q --hard origin/main
+[ -f "$BASE/repo/tools/ai-review/review.py" ] || { echo "main 에 검증기가 없다. 먼저 머지한다"; exit 1; }
 
 "$PYTHON" - "$PLIST" "$LABEL" "$BASE" "$PYTHON" \
   "$(dirname "$CODEX"):$(dirname "$GH"):$(dirname "$PYTHON"):/usr/bin:/bin:/usr/sbin:/sbin" <<'PY'
 import plistlib
 import sys
 plist, label, base, python, path = sys.argv[1:]
-command = ('cd "$1/repo" && git fetch -q origin main && git reset -q --hard origin/main '
-           '&& exec "$2" tools/ai-review/review.py')
+command = 'cd "$1/repo" && exec "$2" tools/ai-review/review.py'
 with open(plist, "wb") as output:
     plistlib.dump({
         "Label": label,
@@ -46,4 +49,4 @@ with open(plist, "wb") as output:
     }, output)
 PY
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "등록했다. 로그: $BASE/review.log"
+echo "등록했다. 검증기 버전: $(git -C "$BASE/repo" rev-parse --short HEAD), 로그: $BASE/review.log"

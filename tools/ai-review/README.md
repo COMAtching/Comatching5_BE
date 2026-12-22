@@ -19,8 +19,10 @@ gh auth login        # 이 계정 이름으로 댓글과 상태가 올라간다
 ./tools/ai-review/install.sh --uninstall   # 해제
 ```
 
-`main` 의 검증기를 `~/.comatching-ai-review/repo` 에 따로 받아 실행한다. 이 폴더가 `main` 에
-머지된 뒤에 설치한다. 로그는 `~/.comatching-ai-review/review.log` 에 있다.
+`main` 의 검증기를 `~/.comatching-ai-review/repo` 에 받아 그 버전에 고정한다. 이 폴더가 `main` 에
+머지된 뒤에 설치한다. **검증기나 `deploy/plan.py` 가 바뀌면 내용을 확인하고 다시 설치한다.** 자동으로
+따라가면 `main` 에 머지할 수 있는 누구나 이 Mac 에서 코드를 실행할 수 있기 때문이다. 버전이 다르면
+PR 댓글에 알리고 자동 머지를 멈춘다. 로그는 `~/.comatching-ai-review/review.log` 에 있다.
 
 ```bash
 python3 tools/ai-review/review.py --pr 120             # 다시 검증
@@ -47,8 +49,8 @@ python3 tools/ai-review/review.py --pr 120 --dry-run   # 게시하지 않고 출
 
 모델이 아니라 `review.py` 가 판정한다.
 
-- `failure`: blocker 가 하나라도 있다.
-- `error`: 검증자 하나라도 끝내지 못했다. 실행 실패, 형식 오류, 검토하지 않은 파일, 너무 큰 PR.
+- `failure`: blocker 가 하나라도 있다. 끝내지 못한 검증자가 있어도 같다.
+- `error`: blocker 는 없지만 검증자 하나라도 끝내지 못했다. 실행 실패, 형식 오류, 검토하지 않은 파일, 너무 큰 PR.
   같은 커밋을 자동으로 두 번까지 시도하고, 그 뒤에는 `--pr` 로 직접 실행한다.
 - `success`: 여섯 검증자가 모든 파일을 검토했고 blocker 가 없다. major 가 있으면 개수를 표시하므로
   머지 전에 댓글을 읽는다.
@@ -76,6 +78,8 @@ python3 tools/ai-review/review.py --pr 120 --dry-run   # 게시하지 않고 출
 - Codex 는 PR 소스의 임시 사본과 시스템 도구만 읽을 수 있다. 홈 디렉터리, 파일 쓰기, 네트워크는
   막혀 있다. PR 의 코드를 빌드하거나 실행하지 않는다.
 - PR 안의 `AGENTS.md` 는 지시로 읽지 않는다.
+- 다른 계정이 올린 `AI 게이트` 상태는 믿지 않고 되돌린다. 다만 다음 확인까지 최대 2분은 그 상태가
+  보이고, 저장소 관리자는 필수 체크를 우회할 수 있다. 팀 밖의 사람을 막는 장치로 보면 안 된다.
 - 댓글에서 비밀값 형태의 문자열과 `@` 멘션을 지운다.
 
 ## 성능 측정
