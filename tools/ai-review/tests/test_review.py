@@ -51,6 +51,23 @@ class RoleSelection(Base):
         self.assertIn("security", self.roles("gateway-service/src/main/java/A.java"))
         self.assertIn("security", self.roles(".github/workflows/deploy.yml"))
 
+    def test_code_outside_the_usual_packages(self):
+        root = review.ROOT
+        for path, role in {
+            "matching-service/src/main/java/com/comatching/matching/global/config/KafkaTopicConfig.java": "contract",
+            "user-service/src/main/java/com/comatching/user/domain/admin/user/dto/AdminInventoryCounts.java": "contract",
+            "user-service/src/main/java/com/comatching/user/domain/report/ReportRepository.java": "operations",
+            "matching-service/src/main/java/com/comatching/matching/domain/vo/Mbti.java": "operations",
+            ".env.prod.example": "operations",
+            "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java": "security",
+            "user-service/src/main/java/com/comatching/user/domain/member/service/MemberServiceImpl.java": "security",
+            "common-module/src/main/java/com/comatching/common/aop/RoleCheckAspect.java": "security",
+        }.items():
+            with self.subTest(path):
+                self.assertTrue((root / path).is_file())
+                change = review.Change("", "", root, {path: "+x"})
+                self.assertIn(role, [r["id"] for r in self.settings["roles"] if review.files_for(r, change)])
+
     def test_contract_is_found_by_content_even_when_deleted(self):
         self.assertIn("contract", self.roles(CONTROLLER, diff='-@PostMapping("/api/internal/chat/x")'))
 
@@ -83,6 +100,9 @@ class Gate(Base):
             "JSON 아님": lambda *_: "문제 없습니다",
             "배열": lambda *_: "[]",
             "파일 누락": lambda *_: answer([]),
+            "객체로 온 목록": lambda *_: json.dumps({"summary": "", "reviewed_files": {CHAT: 1}, "findings": {}}),
+            "요약 없음": lambda *_: json.dumps({"summary": None, "reviewed_files": [CHAT], "findings": []}),
+            "문자열 줄 번호": lambda *_: answer([CHAT], finding(line="3")),
             "모르는 심각도": lambda *_: answer([CHAT], finding("critical")),
         }.items():
             with self.subTest(name):
@@ -91,6 +111,11 @@ class Gate(Base):
     def test_one_failed_role_is_not_hidden_by_another(self):
         def ask(prompt, *_):
             return answer([]) if "담당 관점: DB·운영" in prompt else answer(["db/a.sql"])
+        self.assertEqual(self.state(ask, "db/a.sql"), "error")
+
+    def test_unfinished_role_wins_over_findings_so_it_is_retried(self):
+        def ask(prompt, *_):
+            return "" if "담당 관점: DB·운영" in prompt else answer(["db/a.sql"], finding())
         self.assertEqual(self.state(ask, "db/a.sql"), "error")
 
     def test_retries_once(self):
@@ -141,8 +166,8 @@ class Publishing(Base):
 
 
 class Pulls(Base):
-    def pull(self, repo="COMAtching/Comatching5_BE", draft=False):
-        return {"number": 1, "title": "t", "body": None, "draft": draft,
+    def pull(self, repo="COMAtching/Comatching5_BE", draft=False, base="main", number=1):
+        return {"base": {"ref": base}, "number": number, "title": "t", "body": None, "draft": draft,
                 "head": {"sha": "a" * 40, "repo": repo and {"full_name": repo}}}
 
     def test_forks_and_drafts_never_run(self):
@@ -151,6 +176,7 @@ class Pulls(Base):
         self.assertFalse(review.reviewable(self.pull("someone/Comatching5_BE"), repo))
         self.assertFalse(review.reviewable(self.pull(None), repo))
         self.assertFalse(review.reviewable(self.pull(draft=True), repo))
+        self.assertFalse(review.reviewable(self.pull(base="develop"), repo))
 
     def test_poll_skips_finished_and_stops_retrying(self):
         github = mock.Mock()
@@ -163,6 +189,18 @@ class Pulls(Base):
             for _ in range(4):
                 review.poll(github, "COMAtching/Comatching5_BE")
             self.assertEqual(process.call_count, review.MAX_ATTEMPTS)
+            github.gate_state.return_value = "pending"
+            review.poll(github, "COMAtching/Comatching5_BE")
+            self.assertEqual(github.set_status.call_args.args[1:3], (review.GATE, "error"))
+
+    def test_one_broken_pull_does_not_stop_the_others(self):
+        github = mock.Mock()
+        github.pulls.return_value = [self.pull(), self.pull(number=2)]
+        github.gate_state.return_value = None
+        with mock.patch.object(review, "HOME", self.snapshot), \
+                mock.patch.object(review, "process", side_effect=RuntimeError("x")) as process:
+            review.poll(github, "COMAtching/Comatching5_BE")
+        self.assertEqual(process.call_count, 2)
 
     def test_reviewer_crash_marks_gate_as_error(self):
         github = mock.Mock()

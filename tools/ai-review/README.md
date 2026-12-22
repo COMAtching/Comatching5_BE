@@ -32,9 +32,9 @@ python3 tools/ai-review/review.py --pr 120 --dry-run   # 게시하지 않고 출
 | 역할 | 실행 조건 |
 |---|---|
 | 정확성·설계 | 코드가 바뀐 모든 PR |
-| 서비스 간 계약 | `common-module`, 내부 API, Kafka, 토픽 설정 |
+| 서비스 간 계약 | `common-module`, 내부 API, DTO·enum, Kafka, 서비스 설정 |
 | DB·운영 | 마이그레이션, 엔티티, 리포지토리, 설정, compose, 워크플로 |
-| 보안·결제 | 인증, 게이트웨이, 컨트롤러, 주문·아이템, 워크플로 |
+| 보안·결제 | 인증·세션·권한 검사, 게이트웨이, 컨트롤러, 관리자, 주문·아이템, 워크플로 |
 
 조건은 `roles.json`, 관점은 `prompts/` 에서 고친다.
 
@@ -43,7 +43,7 @@ python3 tools/ai-review/review.py --pr 120 --dry-run   # 게시하지 않고 출
 모델이 아니라 `review.py` 가 판정한다.
 
 - `failure`: blocker 또는 major 가 하나라도 있다.
-- `error`: 실행 실패, 형식 오류, 검토하지 않은 파일, 너무 큰 PR. 같은 커밋을 자동으로 두 번까지
+- `error`: 역할 하나라도 끝내지 못했다(지적이 이미 나왔더라도). 실행 실패, 형식 오류, 검토하지 않은 파일, 너무 큰 PR. 같은 커밋을 자동으로 두 번까지
   시도하고, 그 뒤에는 `--pr` 로 직접 실행한다.
 - `success`: 모든 역할이 담당 파일을 빠짐없이 검토했고 blocker 와 major 가 없다.
 
