@@ -1,0 +1,29 @@
+{
+  "model": null,
+  "effort": "high",
+  "roles": [
+    {
+      "id": "correctness",
+      "name": "정확성·설계",
+      "paths": "."
+    },
+    {
+      "id": "contract",
+      "name": "서비스 간 계약",
+      "paths": "^common-module/src/main/|/infra/(client|kafka)/|/outbox/|/event/|/Internal\\w*\\.java$|^docker-compose\\.prod\\.yml$",
+      "content": "/api/internal|@FeignClient|@KafkaListener|KafkaTemplate"
+    },
+    {
+      "id": "operations",
+      "name": "DB·운영",
+      "paths": "^(db|database|monitoring|deploy)/|^docker-compose|^Dockerfile|^\\.github/|\\.ya?ml$|\\.gradle$|/entity/|/repository/",
+      "content": "@Entity\\b|@Scheduled|@Document\\b"
+    },
+    {
+      "id": "security",
+      "name": "보안·결제",
+      "paths": "^gateway-service/|/(auth|security|order|product|item|grant|bankdeposit|filter|interceptor)/|Controller\\.java$|SecurityConfig|^\\.github/|/application[\\w-]*\\.ya?ml$",
+      "content": "@RequireRole|@CurrentMember|permitAll"
+    }
+  ]
+}
