@@ -25,7 +25,7 @@ case " $* " in
     bad up && exit 1
     apps=${*##*--no-build}
     for app in ${apps:-user-service chat-service}; do hash_of "$app" > "$LOG.running.$app"; done
-    [ -n "${DIE_ON_UP:-}" ] && ! grep -q "$BAD_TAG" .env.images && kill -9 $PPID ;;
+    [ -n "${DIE_ON_UP:-}" ] && ! grep -q "$BAD_TAG" .env.images && kill -9 "$(cat "$LOG.pid")" ;;
   *" config "*) echo "${!#} $(hash_of "${!#}")" ;;
   *" ps "*) echo "id-${!#}" ;;
   " inspect "*config-hash*) app=${!#}; echo "healthy $(cat "$LOG.running.${app#id-}" 2>/dev/null)" ;;
@@ -75,7 +75,8 @@ class RemoteDeploy(unittest.TestCase):
     def deploy(self, sha, services, fail_at="", base="", **extra):
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "LOG": str(self.log),
                "FAIL_AT": fail_at, "BAD_TAG": sha, "HEALTH_TIMEOUT": "0", "POLL_INTERVAL": "0", **extra}
-        return subprocess.run(["bash", str(SCRIPT), sha, services, sha + "-1-1", base], cwd=self.root, env=env,
+        remember_pid = 'echo $$ > "$LOG.pid"; exec bash "$@"'
+        return subprocess.run(["bash", "-c", remember_pid, "-", str(SCRIPT), sha, services, sha + "-1-1", base], cwd=self.root, env=env,
                               capture_output=True, text=True)
 
     def tags(self):
