@@ -46,10 +46,10 @@ RISKY_CONTENT = re.compile(
     r"|@Document\b|@RequireRole|FORBIDDEN|validateRoomMember")
 
 # 승인 없이 배포해도 되는 경로. 새 패키지나 서비스가 생기면 기본은 승인이다.
-# 컨트롤러와 채팅 서비스는 접근 권한 검사를 담고 있어 넣지 않는다.
+# 컨트롤러, 채팅 서비스와 저장소, 푸시(FCM) 서비스는 접근 권한이나 세션 검사를 담고 있어 넣지 않는다.
 LOW_RISK = re.compile(
-    r"^(chat-service|notification)/src/main/java/.*/(domain/(dto|enums|repository)|global/exception)/"
-    r"|^notification/src/main/java/.*/domain/service/"
+    r"^(chat-service|notification)/src/main/java/.*/(domain/(dto|enums)|global/exception)/"
+    r"|^notification/src/main/java/.*/domain/service/email/"
     r"|^(" + "|".join(SERVICES) + r"|common-module)/src/test/"
     r"|^(docs|tools|architecture)/|\.md$|^\.gitignore$|^[\w.-]*local[\w.-]*$|^docker-compose\.monitoring\.yml$"
 )

@@ -64,7 +64,7 @@ class Risk(unittest.TestCase):
                 self.assertEqual(classify(path)["risk"], "high")
 
     def test_risky_code_is_found_by_content(self):
-        path = f"notification/{JAVA}/notification/domain/service/fcm/FCMService.java"
+        path = f"notification/{JAVA}/notification/domain/service/email/EmailServiceImpl.java"
         self.assertEqual(classify(path)["risk"], "low")
         for content in ('@GetMapping("/internal/users")', "@Embeddable", "@RequireRole(MemberRole.ROLE_ADMIN)"):
             with self.subTest(content):
@@ -76,6 +76,8 @@ class Risk(unittest.TestCase):
             f"matching-service/{JAVA}/matching/domain/dto/MatchingRequest.java",
             f"chat-service/{JAVA}/chat/domain/service/chatroom/ChatRoomServiceImpl.java",
             f"chat-service/{JAVA}/chat/domain/service/profile/ChatProfileServiceImpl.java",
+            f"chat-service/{JAVA}/chat/domain/repository/ChatRoomRepository.java",
+            f"notification/{JAVA}/notification/domain/service/fcm/FCMService.java",
             f"notification/{JAVA}/notification/infra/controller/FCMController.java",
         ):
             with self.subTest(path):
