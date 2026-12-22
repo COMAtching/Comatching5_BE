@@ -1,19 +1,31 @@
 # ============================================================
 # main 푸시 -> 깃허브에서 이미지 빌드 -> EC2 가 pull 받아 재기동.
 #
-# 단계가 셋으로 나뉜 이유:
+# 단계가 넷으로 나뉜 이유:
+#   plan    마지막으로 배포에 성공한 커밋과 비교해 바뀐 서비스와 위험도를 정한다.
+#           고위험이면 deploy 가 production 환경의 승인을 기다린다.
 #   build   Gradle 을 한 번만 돌려 jar 6개를 만든다. 서비스가 6개라고 Gradle 을
 #           6번 돌리면 common-module 컴파일을 6번 반복하게 된다.
 #           테스트는 여기서 돌리지 않는다 - PR 시점에 test.yml 이 이미 돌렸다.
 #           배포를 붙잡고 다시 도는 것은 같은 검증을 두 번 하는 셈이다.
 #   images  jar 하나씩 받아 얇은 런타임 이미지로 만들어 GHCR 에 올린다.
-#           서비스끼리 의존이 없으니 6개가 동시에 돈다(matrix).
-#   deploy  EC2 에 SSH 로 들어가 pull 하고 compose 를 다시 올린다.
+#           바뀐 서비스만, 동시에 만든다(matrix).
+#   deploy  EC2 에서 deploy/remote-deploy.sh 를 실행한다. 바뀐 서비스만 교체하고,
+#           정상 확인에 실패하면 이전 버전으로 되돌린다.
+#
+# 승인 대기 중인 배포가 있으면 뒤의 배포도 기다린다. 승인하거나 거절해야 풀린다.
+# 거절한 변경도 main 에는 남아 있으므로 다음 배포 계획에 다시 포함되어 승인을 묻는다.
+#
+# 환경 설정 (Settings > Environments, 둘 다 main 브랜치만 허용):
+#   production       승인자 지정. 고위험 배포
+#   production-auto  승인자 없음. 저위험 배포
+# production 이 없으면 GitHub 이 승인 규칙 없는 환경을 새로 만든다. 이름을 바꾸지 말 것.
 #
 # 필요한 저장소 시크릿 (Settings > Secrets and variables > Actions):
 #   EC2_HOST     EC2 퍼블릭 IP 또는 도메인
 #   EC2_USER     ec2-user (Amazon Linux) 또는 ubuntu
 #   EC2_SSH_KEY  EC2 접속용 개인키 전문 (-----BEGIN ... 부터 끝까지)
+#   DEPLOY_ALERT_WEBHOOK_URL  (선택) 배포 실패를 알릴 디스코드 웹훅
 #
 # EC2 에서 한 번만 해둘 것 - GHCR 이미지를 받으려면 로그인이 필요하다
 # (레포가 비공개면 패키지도 비공개다):
@@ -46,9 +58,78 @@ env:
   # GHCR 경로는 소문자만 허용한다(레포명은 Comatching5_BE 지만 여기선 소문자).
   IMAGE_PREFIX: ghcr.io/comatching/comatching5_be
 
+permissions:
+  contents: read
+
 jobs:
+  plan:
+    name: 배포 계획
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    outputs:
+      services: ${{ steps.plan.outputs.services }}
+      service_list: ${{ steps.plan.outputs.service_list }}
+      risk: ${{ steps.plan.outputs.risk }}
+      base: ${{ steps.base.outputs.sha }}
+      pipeline_changed: ${{ steps.guard.outputs.changed }}
+      tag: ${{ steps.guard.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 환경을 쓰는 잡은 GitHub 이 배포 기록을 남긴다. 그중 성공한 최신 커밋이 기준이다.
+      # 기록이 아직 없는 첫 실행에서만 성공한 워크플로 실행으로 대신한다.
+      - name: 마지막 배포 커밋 찾기
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                deployments(first: 100, environments: ["production", "production-auto"],
+                            orderBy: {field: CREATED_AT, direction: DESC}) {
+                  nodes { commitOid statuses(first: 20) { nodes { state } } }
+                }
+              }
+            }' --jq '[.data.repository.deployments.nodes[]
+                      | select(any(.statuses.nodes[]; .state == "SUCCESS")) | .commitOid][0] // ""')
+          if [ -z "$BASE" ]; then
+            BASE=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""')
+          fi
+          echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+
+      # 분류기도 배포 대상 커밋의 것이다. 분류기를 잘못 고쳐도 승인이 빠지지 않게
+      # 배포 경로의 변경은 분류기를 실행하기 전에 따로 확인한다. 판단할 수 없으면 바뀐 것으로 본다.
+      - name: 배포 경로 변경 확인
+        id: guard
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          CHANGED=true
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- deploy .github; then CHANGED=false; fi
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+          # deploy 잡만 다시 돌려도 같은 이미지를 가리키도록 태그를 여기서 정한다.
+          echo "tag=$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: 서비스와 위험도 결정
+        id: plan
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: python3 deploy/plan.py
+
   build:
     name: jar 빌드
+    needs: plan
+    if: needs.plan.outputs.services != '[]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +161,7 @@ jobs:
 
   images:
     name: 이미지 (${{ matrix.service }})
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -89,13 +170,7 @@ jobs:
       # 한 서비스가 실패해도 나머지는 끝까지 만든다. 어디가 깨졌는지 한 번에 본다.
       fail-fast: false
       matrix:
-        service:
-          - gateway-service
-          - user-service
-          - matching-service
-          - chat-service
-          - item-service
-          - notification
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -112,14 +187,16 @@ jobs:
       # 클래스만 든 -plain). 그대로 cp 하면 대상이 디렉터리가 아니라고 실패하고,
       # 설령 통과해도 어느 쪽이 복사될지 알 수 없다.
       - name: 빌드 컨텍스트 준비
+        env:
+          SERVICE: ${{ matrix.service }}
         run: |
           set -euo pipefail
           mkdir -p ci-context
-          JAR=$(find "jars/${{ matrix.service }}/build/libs" -name '*.jar' ! -name '*-plain.jar')
+          JAR=$(find "jars/$SERVICE/build/libs" -name '*.jar' ! -name '*-plain.jar')
           COUNT=$(echo "$JAR" | grep -c . || true)
           if [ "$COUNT" -ne 1 ]; then
             echo "실행 가능한 jar 가 정확히 하나여야 하는데 ${COUNT}개다:"
-            ls -la "jars/${{ matrix.service }}/build/libs"
+            ls -la "jars/$SERVICE/build/libs"
             exit 1
           fi
           cp "$JAR" ci-context/app.jar
@@ -134,9 +211,18 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # 태그 둘을 같이 올린다.
-      #   :latest       사람이 눈으로 볼 때 쓰는 이름
-      #   :<커밋 SHA>   실제로 배포에 쓰는 이름. 어떤 커밋이 떠 있는지가 명확하고,
-      #                 되돌릴 때 예전 SHA 를 그대로 지목할 수 있다.
+      #   :latest                  사람이 눈으로 볼 때 쓰는 이름
+      #   :<커밋 SHA>-<실행>-<시도>  실제로 배포에 쓰는 이름. 빌드마다 달라서 덮어쓰이지 않는다.
+      # 이미 배포했을 수 있는 이미지를 덮어쓰면 되돌릴 대상이 사라진다.
+      - name: 태그 중복 확인
+        env:
+          IMAGE: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ needs.plan.outputs.tag }}
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "이미 올라간 태그다. 이 잡만 다시 돌리지 말고 워크플로 전체를 다시 실행한다."
+            exit 1
+          fi
+
       - uses: docker/build-push-action@v6
         with:
           context: ci-context
@@ -144,57 +230,58 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:latest
-            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ needs.plan.outputs.tag }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   deploy:
     name: EC2 배포
-    needs: images
+    needs: [plan, images]
+    # 설정만 바뀌면 images 는 건너뛴다. 실패나 취소와는 구분한다.
+    if: >-
+      !cancelled() && needs.plan.result == 'success'
+      && (needs.images.result == 'success'
+          || (needs.images.result == 'skipped' && needs.plan.outputs.services == '[]'))
     runs-on: ubuntu-latest
+    # 저위험이 확실할 때만 승인 없는 환경을 쓴다.
+    environment: ${{ needs.plan.outputs.risk == 'low' && needs.plan.outputs.pipeline_changed == 'false' && 'production-auto' || 'production' }}
     steps:
-      - name: SSH 로 pull + 재기동
+      - name: 배포 + 정상 확인 (실패 시 롤백)
         uses: appleboy/ssh-action@v1
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_TAG: ${{ needs.plan.outputs.tag }}
+          DEPLOY_SERVICES: ${{ needs.plan.outputs.service_list }}
+          # 전체를 다시 배포하는 수동 실행은 기준을 확인하지 않는다. 기록이 어긋났을 때의 복구 수단이다.
+          DEPLOY_BASE: ${{ github.event_name != 'workflow_dispatch' && needs.plan.outputs.base || '' }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          script_stop: true
+          # 단계별 제한을 모두 채워도 롤백까지 끝나는 시간이다. 기본값 10분이면 롤백 도중 끊긴다.
+          command_timeout: 100m
+          envs: DEPLOY_SHA,DEPLOY_SERVICES,DEPLOY_TAG,DEPLOY_BASE
+          # origin/main 이 아니라 승인받은 커밋을 배포한다. 승인을 기다리는 동안
+          # main 이 앞서 나갔을 수 있다.
           script: |
             set -euo pipefail
             cd ~/comatching
+            git fetch -q origin main
+            script=$(mktemp)
+            trap 'rm -f "$script"' EXIT
+            git show "$DEPLOY_SHA:deploy/remote-deploy.sh" > "$script"
+            bash "$script" "$DEPLOY_SHA" "$DEPLOY_SERVICES" "$DEPLOY_TAG" "$DEPLOY_BASE"
 
-            # 컴포즈 파일·설정 갱신. .env.prod 는 추적 대상이 아니라 reset 에
-            # 지워지지 않는다(추적되지 않는 파일은 건드리지 않음).
-            git fetch origin main
-            git reset --hard origin/main
-
-            # 배포한 태그를 .env.prod 에 박아 둔다. 나중에 사람이 손으로
-            # docker compose up 을 해도 지금 뜬 것과 같은 버전이 뜬다.
-            if grep -q '^IMAGE_TAG=' .env.prod; then
-              sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${{ github.sha }}|" .env.prod
-            else
-              echo "IMAGE_TAG=${{ github.sha }}" >> .env.prod
-            fi
-
-            docker compose -f docker-compose.prod.yml --env-file .env.prod pull
-            # --no-build: EC2 에서 소스를 빌드하지 않는다. 이미지는 이미 만들어져 있다.
-            docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build
-
-            # 배포마다 서비스 6개의 이미지(~3GB 세트)가 새로 쌓인다. prune -f 는
-            # 태그 없는 것만 지우는데, 옛 커밋 SHA 이미지는 태그가 붙어 있어
-            # 그대로 남는다. -a 로 "컨테이너가 쓰지 않는 것"을 전부 지운다.
-            # 예전엔 until=72h 로 롤백 여지를 뒀지만, 머지가 잦은 날 세대가
-            # 쌓여 29GB 디스크가 가득 차 배포 자체가 죽었다(2026-08-26).
-            # 롤백은 GHCR 에 남아 있는 이미지를 다시 pull 하면 된다.
-            docker image prune -af
-
-      - name: 상태 확인
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          script: |
-            cd ~/comatching
-            docker compose -f docker-compose.prod.yml --env-file .env.prod ps
+  notify:
+    name: 실패 알림
+    needs: [plan, build, images, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          WEBHOOK_URL: ${{ secrets.DEPLOY_ALERT_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK_URL" ] || { echo "웹훅이 설정되지 않아 알림을 건너뛴다."; exit 0; }
+          jq -n --arg content "배포 실패 또는 승인 거절 (${GITHUB_SHA:0:10}): $RUN_URL" '{$content}' \
+            | curl -fsS --max-time 10 -H 'Content-Type: application/json' -d @- "$WEBHOOK_URL"

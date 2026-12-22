@@ -49,8 +49,13 @@ openssl rand -hex 32                  # 출력값을 INTERNAL_SERVICE_TOKEN에 �
 운영 Compose는 `.env.prod`의 프로파일을 읽는다. 운영 서버의 기존 `.env.prod`에도 **배포 전에 `SPRING_PROFILES_ACTIVE=aws`를 추가**해야 한다. 빠져 있으면 Compose 설정 검증 단계에서 중단된다.
 
 ```bash
-docker compose -f docker-compose.prod.yml --env-file .env.prod config --quiet
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build
+# 이미 배포된 서버
+./deploy/compose.sh config --quiet
+./deploy/compose.sh up -d --no-build
+
+# 새 서버에서 직접 빌드
+./deploy/compose.sh init "$(git rev-parse HEAD)"
+./deploy/compose.sh up -d --build
 ```
 
 일반 `java -jar` 또는 `bootRun` 실행은 먼저 해당 env를 환경변수로 로드한다.
