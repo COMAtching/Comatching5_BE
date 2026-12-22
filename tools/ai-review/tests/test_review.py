@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import review  # noqa: E402
 
 CHAT = "chat-service/src/main/java/com/comatching/chat/domain/service/chat/ChatService.java"
-CONTROLLER = "chat-service/src/main/java/com/comatching/chat/infra/controller/EvidenceController.java"
 
 
 def answer(files, *findings, summary="요약"):
@@ -29,6 +28,9 @@ class Base(unittest.TestCase):
         logger = mock.patch.object(review, "log")
         logger.start()
         self.addCleanup(logger.stop)
+        home = mock.patch.object(review, "HOME", self.snapshot)
+        home.start()
+        self.addCleanup(home.stop)
 
     def change(self, *paths, diff="+x"):
         return review.Change("제목", "설명", self.snapshot, {p: diff for p in paths})
@@ -37,39 +39,18 @@ class Base(unittest.TestCase):
         return review.review(change, self.settings, ask, workers=1)
 
 
-class RoleSelection(Base):
-    def roles(self, *paths, diff="+x"):
-        change = self.change(*paths, diff=diff)
-        return [r["id"] for r in self.settings["roles"] if review.files_for(r, change)]
+class Roles(Base):
+    def test_every_role_sees_every_file_with_its_own_prompt(self):
+        prompts = []
 
-    def test_plain_change_needs_only_correctness(self):
-        self.assertEqual(self.roles(CHAT), ["correctness"])
-
-    def test_paths_select_specialists(self):
-        self.assertIn("operations", self.roles("db/migrations/a.sql"))
-        self.assertIn("contract", self.roles("common-module/src/main/java/com/comatching/common/dto/A.java"))
-        self.assertIn("security", self.roles("gateway-service/src/main/java/A.java"))
-        self.assertIn("security", self.roles(".github/workflows/deploy.yml"))
-
-    def test_code_outside_the_usual_packages(self):
-        root = review.ROOT
-        for path, role in {
-            "matching-service/src/main/java/com/comatching/matching/global/config/KafkaTopicConfig.java": "contract",
-            "user-service/src/main/java/com/comatching/user/domain/admin/user/dto/AdminInventoryCounts.java": "contract",
-            "user-service/src/main/java/com/comatching/user/domain/report/ReportRepository.java": "operations",
-            "matching-service/src/main/java/com/comatching/matching/domain/vo/Mbti.java": "operations",
-            ".env.prod.example": "operations",
-            "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java": "security",
-            "user-service/src/main/java/com/comatching/user/domain/member/service/MemberServiceImpl.java": "security",
-            "common-module/src/main/java/com/comatching/common/aop/RoleCheckAspect.java": "security",
-        }.items():
-            with self.subTest(path):
-                self.assertTrue((root / path).is_file())
-                change = review.Change("", "", root, {path: "+x"})
-                self.assertIn(role, [r["id"] for r in self.settings["roles"] if review.files_for(r, change)])
-
-    def test_contract_is_found_by_content_even_when_deleted(self):
-        self.assertIn("contract", self.roles(CONTROLLER, diff='-@PostMapping("/api/internal/chat/x")'))
+        def ask(prompt, *_):
+            prompts.append(prompt)
+            return answer([CHAT, "db/a.sql"])
+        results = self.review(self.change(CHAT, "db/a.sql"), ask)
+        self.assertEqual(len(results), len(self.settings["roles"]))
+        self.assertEqual(len(prompts), len(self.settings["roles"]))
+        for prompt in prompts:
+            self.assertEqual(prompt.count("## 담당 관점:"), 1)
 
 
 class Gate(Base):
@@ -78,13 +59,14 @@ class Gate(Base):
     def state(self, ask, *paths):
         return review.verdict(self.review(self.change(*(paths or (CHAT,))), ask))[0]
 
+    def test_only_blocker_fails_but_major_is_shown(self):
+        results = self.review(self.change(CHAT), lambda *_: answer([CHAT], finding("major")))
+        self.assertEqual(review.verdict(results), ("success", "통과. 머지 전에 확인할 major %d건" % len(self.settings["roles"])))
+        self.assertEqual(self.state(lambda *_: answer([CHAT], finding("blocker"))), "failure")
+
     def test_clean_and_minor_pass(self):
         self.assertEqual(self.state(lambda *_: answer([CHAT])), "success")
         self.assertEqual(self.state(lambda *_: answer([CHAT], finding("minor"))), "success")
-
-    def test_major_and_blocker_fail(self):
-        for severity in ("major", "blocker"):
-            self.assertEqual(self.state(lambda *_: answer([CHAT], finding(severity))), "failure")
 
     def test_unusable_results_are_errors(self):
         def crash(*_):
@@ -115,11 +97,11 @@ class Gate(Base):
 
     def test_unfinished_role_wins_over_findings_so_it_is_retried(self):
         def ask(prompt, *_):
-            return "" if "담당 관점: DB·운영" in prompt else answer(["db/a.sql"], finding())
+            return "" if "담당 관점: DB·운영" in prompt else answer(["db/a.sql"], finding("blocker"))
         self.assertEqual(self.state(ask, "db/a.sql"), "error")
 
     def test_retries_once(self):
-        replies = iter(["", answer([CHAT])])
+        replies = iter([""] + [answer([CHAT])] * len(self.settings["roles"]))
         self.assertEqual(self.state(lambda *_: next(replies)), "success")
 
     def test_no_code_change_passes(self):
@@ -136,7 +118,7 @@ class Splitting(Base):
             seen.extend(listed)
             return answer(listed)
         results = self.review(self.change(*paths, diff="x" * 40_000), ask)
-        self.assertEqual(sorted(seen), paths)
+        self.assertEqual(sorted(seen), sorted(paths * len(self.settings["roles"])))
         self.assertEqual(review.verdict(results)[0], "success")
 
     def test_too_large_is_an_error(self):
@@ -160,9 +142,9 @@ class Publishing(Base):
         self.assertNotIn("<!-- x", body)
 
     def test_failure_is_visible(self):
-        body = self.render()
+        body = self.render(severity="blocker")
         self.assertTrue(body.startswith(review.MARKER))
-        self.assertIn("머지 전에 고칠 문제 1건", body)
+        self.assertIn(f"머지 전에 고칠 blocker {len(self.settings['roles'])}건", body)
 
 
 class Pulls(Base):
@@ -216,6 +198,80 @@ class Pulls(Base):
                 mock.patch.object(review, "review", return_value=[]):
             review.process(github, self.pull())
         github.comment.assert_not_called()
+
+
+class AutoMerge(Base):
+    def setUp(self):
+        super().setUp()
+        self.github = mock.Mock()
+        self.github.tests.return_value = "passed"
+        self.github.changes_requested.return_value = False
+
+    def eligible(self, low_risk=True, **extra):
+        change = self.change(CHAT)
+        change.low_risk = low_risk
+        found = [finding(**extra)] if extra else []
+        results = self.review(change, lambda *_: answer([CHAT], *found))
+        return review.can_auto_merge(change, results, self.settings)
+
+    def test_only_low_risk_without_serious_findings(self):
+        self.assertTrue(self.eligible())
+        self.assertTrue(self.eligible(severity="minor"))
+        self.assertFalse(self.eligible(severity="major"))
+        self.assertFalse(self.eligible(severity="blocker"))
+        self.assertFalse(self.eligible(low_risk=False))
+
+    def test_reviewer_and_tools_never_merge_themselves(self):
+        for path in ("tools/ai-review/review.py", "tools/bank-transaction-probe/x.mjs", "CLAUDE.md",
+                     "AGENTS.md", "docs/code-review-guidelines.md"):
+            with self.subTest(path):
+                self.assertFalse(review.low_risk("a", "b", ["docs/a.md", path]))
+
+    def test_missing_classifier_means_no_auto_merge(self):
+        with mock.patch.object(review, "ROOT", self.snapshot):
+            self.assertFalse(review.low_risk("a", "b", ["docs/a.md"]))
+
+    def test_waits_for_tests_then_merges_the_reviewed_commit(self):
+        review.update_ready(1, "a" * 40)
+        self.github.tests.return_value = "waiting"
+        review.merge_when_ready(self.github, 1, "a" * 40)
+        self.github.merge.assert_not_called()
+        self.github.tests.return_value = "passed"
+        review.merge_when_ready(self.github, 1, "a" * 40)
+        review.merge_when_ready(self.github, 1, "a" * 40)
+        self.github.merge.assert_called_once_with(1, "a" * 40)
+
+    def test_never_merges_when_something_is_wrong(self):
+        review.merge_when_ready(self.github, 1, "a" * 40)      # 대상으로 정해지지 않음
+        review.update_ready(1, "a" * 40)
+        review.merge_when_ready(self.github, 1, "b" * 40)      # 새 커밋
+        self.github.changes_requested.return_value = True
+        review.merge_when_ready(self.github, 1, "a" * 40)      # 사람이 수정을 요청함
+        self.github.changes_requested.return_value = False
+        self.github.tests.return_value = "failed"
+        review.merge_when_ready(self.github, 1, "a" * 40)      # 테스트 실패
+        self.github.merge.assert_not_called()
+
+    def test_failed_merge_is_reported_once(self):
+        review.update_ready(1, "a" * 40)
+        self.github.merge.side_effect = review.ReviewError("409")
+        for _ in range(3):
+            review.merge_when_ready(self.github, 1, "a" * 40)
+        self.assertEqual(self.github.merge.call_count, 1)
+        self.assertEqual(self.github.set_status.call_args.args[2], "error")
+
+    def test_required_checks(self):
+        def state(*runs):
+            data = {"check_runs": [{"id": i, "name": n, "conclusion": c, "app": {"slug": app}}
+                                   for i, (n, c, app) in enumerate(runs)]}
+            with mock.patch.object(review, "gh_api", return_value=data):
+                return review.GitHub("o/r").tests("a")
+        unit, integration, actions = "단위 테스트", "통합 테스트", "github-actions"
+        self.assertEqual(state((unit, "success", actions), (integration, "success", actions)), "passed")
+        self.assertEqual(state((unit, "success", actions)), "waiting")
+        self.assertEqual(state((unit, "success", actions), (integration, None, actions)), "waiting")
+        self.assertEqual(state((unit, "success", actions), (integration, "cancelled", actions)), "failed")
+        self.assertEqual(state((unit, "success", actions), (integration, "success", "someone")), "waiting")
 
 
 if __name__ == "__main__":

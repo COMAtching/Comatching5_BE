@@ -43,15 +43,17 @@ def evaluate(commit, case, settings):
     with tempfile.TemporaryDirectory(prefix="ai-review-eval-") as directory:
         change = prepare(commit, case, Path(directory).resolve())
         results = review.review(change, settings, workers=1)
-    blocking = [(r.role["id"], f) for r in results for f in r.blocking]
+    serious = [(r.role["id"], f) for r in results for f in r.findings if f["severity"] != "minor"]
     errors = [f"{r.role['id']}: {r.error}" for r in results if r.error]
     if case["expect"]:
         # 같은 파일의 다른 지적을 검출로 세지 않도록 내용까지 본다
-        passed = any(case["expect"] in f["file"] and re.search(case["about"], f["title"]) for _, f in blocking)
+        hits = [f for role, f in serious if case["expect"] in f["file"] and re.search(case["about"], f["title"])
+                and role == case.get("role", role)]
+        passed = bool(hits)
     else:
-        passed = not blocking
+        hits, passed = [], not serious
     return {"id": case["id"], "planted": bool(case["expect"]), "passed": passed and not errors,
-            "roles": [r.role["id"] for r in results], "blocking": blocking, "errors": errors,
+            "stopped": any(f["severity"] == "blocker" for f in hits), "serious": serious, "errors": errors,
             "seconds": round(time.monotonic() - started)}
 
 
@@ -66,14 +68,15 @@ def main():
             outcome = future.result()
             outcomes.append(outcome)
             print(f"{'통과' if outcome['passed'] else '실패'} {outcome['id']} "
-                  f"({outcome['seconds']}초, {', '.join(outcome['roles'])})", flush=True)
-            for role, finding in outcome["blocking"]:
+                  f"({outcome['seconds']}초{', 게이트가 막음' if outcome['stopped'] else ''})", flush=True)
+            for role, finding in outcome["serious"]:
                 print(f"    [{role}/{finding['severity']}] {finding['file']}:{finding['line']} {finding['title']}")
             for error in outcome["errors"]:
                 print(f"    오류 {error}")
     for label, planted in (("버그 검출", True), ("정상 변경 통과", False)):
         group = [o for o in outcomes if o["planted"] == planted]
         print(f"{label}: {sum(o['passed'] for o in group)}/{len(group)}")
+    print(f"게이트가 막은 버그: {sum(o['stopped'] for o in outcomes)}/{sum(o['planted'] for o in outcomes)}")
     return 0 if all(o["passed"] for o in outcomes) else 1
 
 

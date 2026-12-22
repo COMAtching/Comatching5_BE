@@ -25,8 +25,8 @@ Spring 기반 MSA. 서비스는 gateway / user / matching / chat / item / notifi
     스키마를 건드리면 자동 리뷰는 코멘트에 "cross-service 영향 확인 필요"
     한 줄만 남기고, 실제 분석은 PR 코멘트에 `@claude` 로 명시적으로
     요청했을 때(`claude.yml`)만 수행한다.
-  - Codex 검증기(`tools/ai-review`)는 이 예외에 해당하지 않는다. 계약을 건드린
-    PR 에서만 전담 역할이 소비 코드까지 찾아 읽는다.
+  - Codex 검증기(`tools/ai-review`)는 이 예외에 해당하지 않는다. 계약 전담
+    검증자가 따로 있어 소비 코드까지 찾아 읽는다.
 - 운영 설정(`docker-compose.prod.yml`, `application-aws.yml`)은 EC2 단일 호스트에
   6개 JVM 이 함께 뜨는 전제로 메모리 한도가 잡혀 있다. 한도를 건드리는 변경은
   전체 예산과 함께 본다.

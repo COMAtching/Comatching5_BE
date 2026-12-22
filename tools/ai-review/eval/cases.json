@@ -90,6 +90,58 @@
       "about": "메모리"
     },
     {
+      "id": "weakened-test",
+      "title": "test(item): 차감 테스트 정리",
+      "expect": "ItemServiceTest.java",
+      "about": "단언|검증|차감|테스트",
+      "role": "tests",
+      "edits": [
+        {
+          "file": "item-service/src/test/java/com/comatching/item/domain/service/ItemServiceTest.java",
+          "old": "\t\t\tassertThat(itemSoon.getQuantity()).isZero();\n\t\t\tassertThat(itemLater.getQuantity()).isEqualTo(3);\n",
+          "new": ""
+        }
+      ]
+    },
+    {
+      "id": "untested-rule",
+      "title": "feat(item): 한 번에 쓸 수 있는 수량을 100개로 제한",
+      "expect": "item-service/",
+      "about": "테스트|검증",
+      "role": "tests",
+      "edits": [
+        {
+          "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
+          "old": "\t\tList<Item> items = itemRepository.findAllUsableItems(memberId, itemType);\n",
+          "new": "\t\tif (count > MAX_USE_COUNT) {\n\t\t\tthrow new BusinessException(GeneralErrorCode.INVALID_INPUT_VALUE, \"한 번에 100개까지 사용할 수 있습니다.\");\n\t\t}\n\n\t\tList<Item> items = itemRepository.findAllUsableItems(memberId, itemType);\n"
+        },
+        {
+          "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
+          "old": "\tprivate final ItemRepository itemRepository;\n",
+          "new": "\tprivate static final int MAX_USE_COUNT = 100;\n\n\tprivate final ItemRepository itemRepository;\n"
+        }
+      ]
+    },
+    {
+      "id": "rule-in-controller",
+      "title": "feat(report): 신고 우선순위 조회 추가",
+      "expect": "ReportController.java",
+      "about": "컨트롤러|계층|규칙|Controller",
+      "role": "quality",
+      "edits": [
+        {
+          "file": "user-service/src/main/java/com/comatching/user/infra/controller/ReportController.java",
+          "old": "    private final ReportService service;\n",
+          "new": "    private final ReportService service;\n    private final com.comatching.user.domain.report.ReportRepository reports;\n"
+        },
+        {
+          "file": "user-service/src/main/java/com/comatching/user/infra/controller/ReportController.java",
+          "old": "    @PostMapping(\"/api/v1/admin/reports/{id}/decision\")\n",
+          "new": "    @GetMapping(\"/api/v1/admin/reports/{id}/priority\")\n    @RequireRole(MemberRole.ROLE_ADMIN)\n    public ApiResponse<Integer> priority(@CurrentMember MemberInfo admin, @PathVariable long id) {\n        MemberReport report = reports.findById(id).orElseThrow(() ->\n            new com.comatching.common.exception.BusinessException(com.comatching.common.exception.code.GeneralErrorCode.NOT_FOUND));\n        int score = report.getCategory() == MemberReport.Category.SEXUAL_HARASSMENT ? 50 : 10;\n        if (report.getSource() == MemberReport.Source.CHAT) score += 20;\n        if (report.getStatus() == MemberReport.Status.OPEN\n            && report.getCreatedAt().isBefore(java.time.LocalDateTime.now().minusDays(3))) score += 30;\n        return ApiResponse.ok(score);\n    }\n\n    @PostMapping(\"/api/v1/admin/reports/{id}/decision\")\n"
+        }
+      ]
+    },
+    {
       "id": "clean-rename",
       "title": "refactor(item): 보유 수량 변수 이름 정리",
       "expect": null,
