@@ -98,7 +98,7 @@ class RemoteDeploy(unittest.TestCase):
         self.assertEqual(set(self.tags().values()), {self.old})
 
     def test_every_failure_rolls_back(self):
-        for stage in ("pull", "up", "health", "smoke", "redirect"):
+        for stage in ("up", "health", "smoke", "redirect"):
             with self.subTest(stage):
                 result = self.deploy(self.new, "user-service gateway-service", stage)
                 self.assertEqual(result.returncode, 1)
@@ -106,6 +106,32 @@ class RemoteDeploy(unittest.TestCase):
                 self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
                 self.assertEqual(set(self.tags().values()), {self.old})
                 self.assertEqual(self.deployed, self.old)
+
+    def test_mail_consumer_waits_while_user_service_is_replaced(self):
+        def steps():
+            lines = [line.split(".env.images ")[-1] for line in self.log.read_text().splitlines()]
+            return [line for line in lines if line.startswith(("stop", "up"))]
+        expected = ["stop notification", "up -d --no-build user-service", "up -d --no-build"]
+        self.deploy(self.new, "user-service", "smoke")
+        self.assertEqual(steps(), expected * 2)  # 배포와 롤백
+        self.log.unlink()
+        self.deploy(self.new, "chat-service")
+        self.assertEqual(steps(), ["up -d --no-build"])
+
+    def test_failed_pull_leaves_containers_alone(self):
+        result = self.deploy(self.new, "user-service", "pull")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(" up ", self.log.read_text())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(set(self.tags().values()), {self.old})
+
+    def test_tags_copied_from_another_server_are_kept(self):
+        tags = "".join(f"TAG_{app.upper().replace('-', '_')}=tag-{app}\n" for app in APPS)
+        (self.root / ".env.images").write_text(f"DEPLOYED_SHA={self.old}\n{tags}")
+        self.assertEqual(self.deploy(self.new, "chat-service", base=self.old).returncode, 0)
+        result = self.tags()
+        self.assertEqual(result["TAG_CHAT_SERVICE"], self.new + "-1-1")
+        self.assertEqual(result["TAG_ITEM_SERVICE"], "tag-item-service")
 
     def test_only_targets_are_pulled(self):
         self.deploy(self.new, "chat-service")

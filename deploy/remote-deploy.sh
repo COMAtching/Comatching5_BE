@@ -33,21 +33,22 @@ limit() {
 
 compose() {
   local seconds=30
-  case "$1" in pull) seconds=300 ;; up) seconds=${UP_TIMEOUT:-600} ;; esac
+  case "$1" in pull) seconds=300 ;; stop) seconds=60 ;; up) seconds=${UP_TIMEOUT:-600} ;; esac
   limit "$seconds" docker compose -f docker-compose.prod.yml --env-file .env.prod --env-file "$IMAGES" "$@"
 }
 
 # user-service -> TAG_USER_SERVICE
 tag_name() { echo "TAG_$(echo "$1" | tr 'a-z-' 'A-Z_')"; }
 
+# 인자로 받은 서비스가 모두 정상이 될 때까지 기다린다.
 wait_healthy() {
   local deadline=$((SECONDS + HEALTH_TIMEOUT)) app id status waiting
   while :; do
     waiting=()
-    for app in "${APPS[@]}"; do
+    for app in "$@"; do
       id=$(compose ps -aq "$app" 2>/dev/null || true)
       status=missing
-      [ -z "$id" ] || status=$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || echo unknown)
+      [ -z "$id" ] || status=$(limit 30 docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || echo unknown)
       [ "$status" = healthy ] || waiting+=("$app=$status")
     done
     [ ${#waiting[@]} -gt 0 ] || return 0
@@ -74,7 +75,15 @@ smoke() {
 # if 조건 안에서는 set -e 가 꺼지므로 && 로 이어 붙인다.
 # up 은 로컬에 없는 이미지만 받는다. 롤백할 이전 이미지는 로컬에 남아 있으므로
 # 레지스트리에 장애가 있어도 되돌릴 수 있다.
-start() { compose up -d --no-build && wait_healthy && smoke; }
+#
+# 알림 서비스는 메일을 보낼 때 회원 서비스를 부르고, 7초 안에 응답이 없으면 이벤트를 DLT 로
+# 넘긴다. 회원 서비스를 바꾸는 동안에는 소비를 멈춰 이벤트가 Kafka 에서 기다리게 한다.
+start() {
+  case " ${TARGETS[*]:-} " in *" user-service "*)
+    compose stop notification && compose up -d --no-build user-service && wait_healthy user-service || return 1 ;;
+  esac
+  compose up -d --no-build && wait_healthy "${APPS[@]}" && smoke
+}
 
 # 교체할 서비스만 받는다. 나머지까지 받으면 같은 태그로 다시 올라온 이미지가 섞일 수 있다.
 pull_targets() { [ ${#TARGETS[@]} -eq 0 ] || compose pull -q "${TARGETS[@]}"; }
@@ -94,7 +103,10 @@ done
 
 # 처음 한 번: 지금까지 쓰던 공통 태그(IMAGE_TAG)를 서비스별 태그로 옮긴다.
 # latest 는 어떤 버전인지 알 수 없어 되돌릴 기준이 되지 못한다.
-if [ ! -f "$STATE" ]; then
+# 다른 서버에서 .env.images 를 복사해 왔다면 서비스별 태그를 그대로 쓴다.
+if [ ! -f "$STATE" ] && [ -f "$IMAGES" ]; then
+  cp "$IMAGES" "$STATE"
+elif [ ! -f "$STATE" ]; then
   current=$(sed -n 's/^IMAGE_TAG=//p' .env.prod | tail -1)
   is_sha "$current" || {
     echo ".env.prod 의 IMAGE_TAG 를 지금 떠 있는 버전의 커밋 SHA(40자)로 바꾼 뒤 다시 실행한다."; exit 1; }
@@ -112,6 +124,8 @@ if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$GOOD_SHA" ]; then
 fi
 
 # 이전 배포가 도중에 끊겼을 수 있으므로 디스크의 태그가 아니라 정상 상태에서 시작한다.
+interrupted=no
+[ ! -f "$IMAGES" ] || cmp -s "$IMAGES" "$STATE" || interrupted=yes
 next=$(cat "$STATE")
 for app in ${TARGETS[@]+"${TARGETS[@]}"}; do
   name=$(tag_name "$app")
@@ -122,7 +136,14 @@ git reset -q --hard "$SHA"
 printf '%s\n' "$next" > "$IMAGES"
 
 echo "배포: ${SHA:0:10} / 교체: ${TARGETS[*]:-없음}"
-if pull_targets && start; then
+if ! pull_targets; then
+  restore
+  echo "이미지를 받지 못했다. 컨테이너는 건드리지 않았다."
+  # 이전 배포가 도중에 끊긴 상태였다면 컨테이너도 정상 버전으로 되돌린다.
+  if [ $interrupted = yes ]; then start || echo "이전 버전으로 되돌리지도 못했다. EC2 확인이 필요하다."; fi
+  exit 1
+fi
+if start; then
   # 커밋과 태그를 한 파일로 바꿔치기한다. 도중에 끊겨도 둘이 어긋나지 않는다.
   cp "$IMAGES" "$STATE.tmp"
   mv "$STATE.tmp" "$STATE"

@@ -18,7 +18,7 @@ def classify(*paths, lines=10, content=""):
 
 class ServiceSelection(unittest.TestCase):
     def test_only_changed_service_is_deployed(self):
-        result = classify(f"chat-service/{JAVA}/chat/domain/service/chat/ChatService.java")
+        result = classify(f"chat-service/{JAVA}/chat/domain/dto/ChatMessageResponse.java")
         self.assertEqual(result["services"], ["chat-service"])
         self.assertEqual(result["risk"], "low")
 
@@ -64,7 +64,7 @@ class Risk(unittest.TestCase):
                 self.assertEqual(classify(path)["risk"], "high")
 
     def test_risky_code_is_found_by_content(self):
-        path = f"chat-service/{JAVA}/chat/infra/controller/ReportChatEvidenceController.java"
+        path = f"notification/{JAVA}/notification/domain/service/fcm/FCMService.java"
         self.assertEqual(classify(path)["risk"], "low")
         for content in ('@GetMapping("/internal/users")', "@Embeddable", "@RequireRole(MemberRole.ROLE_ADMIN)"):
             with self.subTest(content):
@@ -75,13 +75,15 @@ class Risk(unittest.TestCase):
             f"matching-service/{JAVA}/matching/domain/component/MatchingItemPolicyImpl.java",
             f"matching-service/{JAVA}/matching/domain/dto/MatchingRequest.java",
             f"chat-service/{JAVA}/chat/domain/service/chatroom/ChatRoomServiceImpl.java",
+            f"chat-service/{JAVA}/chat/domain/service/profile/ChatProfileServiceImpl.java",
+            f"notification/{JAVA}/notification/infra/controller/FCMController.java",
         ):
             with self.subTest(path):
                 result = plan.classify([(path, 1)], lambda p: (DEPLOY.parent / p).read_text())
                 self.assertEqual(result["risk"], "high")
 
     def test_large_change_needs_approval(self):
-        path = f"chat-service/{JAVA}/chat/domain/service/chat/ChatService.java"
+        path = f"notification/{JAVA}/notification/domain/service/email/EmailServiceImpl.java"
         self.assertEqual(classify(path, lines=500)["risk"], "low")
         self.assertEqual(classify(path, lines=501)["risk"], "high")
 
