@@ -3,8 +3,11 @@
 #   ./deploy/compose.sh ps
 #   ./deploy/compose.sh up -d --no-build
 #
-# 새 서버처럼 .env.images 가 없으면 먼저 태그를 정한다. 이미 있으면 덮어쓰지 않는다.
-#   ./deploy/compose.sh init <커밋 SHA>
+# 새 서버에서 직접 빌드해 띄울 때는 먼저 태그를 정한다. 이미 있으면 덮어쓰지 않는다.
+#   ./deploy/compose.sh init "$(git rev-parse HEAD)"
+#   ./deploy/compose.sh up -d --build
+# CI 가 만든 이미지로 옮길 때는 init 대신 기존 서버의 .env.images 를 복사한다. CI 는 바뀐
+# 서비스의 이미지만 올리므로 태그가 서비스마다 다르다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

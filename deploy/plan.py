@@ -19,6 +19,7 @@ SERVICES = (
     "item-service", "notification", "gateway-service",
 )
 MAX_AUTO_LINES = 500
+SQL = re.compile(r"^(db/migrations|database/init)/.*\.sql$")
 
 # 모든 서비스의 jar 또는 이미지에 들어가는 경로
 SHARED_BUILD = re.compile(
@@ -35,25 +36,25 @@ HIGH_RISK = [(reason, re.compile(pattern)) for reason, pattern in (
     ("빌드 설정", r"(^|/)build\.gradle$|^settings\.gradle$|^gradle\.properties$|^gradlew|^gradle/"),
     ("배포 파이프라인", r"^\.github/|^deploy/"),
     ("회원·인증·게이트웨이", r"^(gateway|user)-service/src/main/"),
-    ("결제·아이템", r"^item-service/src/main/"),
+    ("결제·이용권", r"^(item|matching)-service/src/main/"),
     ("서비스 간 계약", r"/src/main/.*/(infra/client|infra/kafka|outbox|event)/|/Internal\w*\.java$"),
 )]
 
-# 경로 이름만으로는 드러나지 않는 계약, 스키마, 권한, 이용권 차감
+# 경로 이름만으로는 드러나지 않는 계약, 스키마, 권한 검사
 RISKY_CONTENT = re.compile(
     r"/internal/|@FeignClient|@KafkaListener|KafkaTemplate|@Entity\b|@Embeddable|@MappedSuperclass"
-    r"|@Document\b|@RequireRole|ItemPolicy|ItemClient")
+    r"|@Document\b|@RequireRole|FORBIDDEN|validateRoomMember")
 
 # 승인 없이 배포해도 되는 경로. 새 패키지나 서비스가 생기면 기본은 승인이다.
 LOW_RISK = re.compile(
-    r"^(chat-service|matching-service|notification)/src/main/java/.*/"
+    r"^(chat-service|notification)/src/main/java/.*/"
     r"(domain/(dto|enums|repository|service)|infra/controller|global/exception)/"
     r"|^(" + "|".join(SERVICES) + r"|common-module)/src/test/"
     r"|^(docs|tools|architecture)/|\.md$|^\.gitignore$|^[\w.-]*local[\w.-]*$|^docker-compose\.monitoring\.yml$"
 )
 
 
-def classify(changes, read=lambda path: ""):
+def classify(changes, read=lambda path: "", exists=lambda path: True):
     """changes: [(경로, 변경 줄 수)] -> 배포 계획"""
     services, reasons, migrations, main_lines = set(), {}, [], 0
     for path, lines in changes:
@@ -62,7 +63,7 @@ def classify(changes, read=lambda path: ""):
         for service in SERVICES:
             if path.startswith((f"{service}/src/main/", f"{service}/build.gradle")):
                 services.add(service)
-        if path.startswith("db/migrations/"):
+        if SQL.match(path) and exists(path):  # 삭제하거나 이름을 바꾼 옛 경로는 적용 대상이 아니다
             migrations.append(path)
         if "/src/main/" in path:
             main_lines += lines
@@ -109,17 +110,24 @@ def read_both(base, head):
     return read
 
 
+def succeeds(*command):
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
 def full_deploy(reason, migrations):
     """migrations 가 None 이면 비교 기준이 없어 알 수 없다는 뜻이다."""
     return {"services": list(SERVICES), "risk": "high", "reasons": {reason: []}, "migrations": migrations}
 
 
 def make_plan(base, head, force_all):
-    known = base and subprocess.run(
-        ("git", "cat-file", "-e", f"{base}^{{commit}}"), capture_output=True).returncode == 0
-    if not known:
+    if not base or not succeeds("git", "cat-file", "-e", f"{base}^{{commit}}"):
         return full_deploy("마지막 배포 커밋을 찾을 수 없음", None)
-    plan = classify(read_changes(base, head), read_both(base, head))
+    plan = classify(read_changes(base, head), read_both(base, head),
+                    lambda path: succeeds("git", "cat-file", "-e", f"{head}:{path}"))
+    # 오래된 실행을 처음부터 다시 돌리면 최신 배포를 되돌리는 계획이 나온다.
+    if not succeeds("git", "merge-base", "--is-ancestor", base, head):
+        plan["risk"] = "high"
+        plan["reasons"]["지금 배포된 버전보다 오래된 커밋"] = []
     return full_deploy("수동 실행 - 전체 재배포", plan["migrations"]) if force_all else plan
 
 
@@ -135,7 +143,7 @@ def summary(plan, base, head):
         more = f" 외 {len(paths) - 5}개" if len(paths) > 5 else ""
         lines.append(f"  - {reason}{': ' if shown else ''}{shown}{more}")
     if plan["migrations"] is None:
-        lines += ["", "> [!WARNING]", "> 비교 기준이 없어 적용할 SQL 을 알 수 없다. 승인 전에 `db/migrations` 를 직접 확인한다."]
+        lines += ["", "> [!WARNING]", "> 비교 기준이 없어 적용할 SQL 을 알 수 없다. 승인 전에 `db/migrations` 와 `database/init` 을 직접 확인한다."]
     elif plan["migrations"]:
         lines += ["", "> [!WARNING]",
                   "> 마지막 성공 배포 이후 추가되거나 바뀐 SQL 이다. 운영 DB 에 아직 적용하지 않은 것을 승인 전에 적용한다.",

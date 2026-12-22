@@ -70,10 +70,15 @@ class Risk(unittest.TestCase):
             with self.subTest(content):
                 self.assertEqual(classify(path, content=content)["risk"], "high")
 
-    def test_ticket_policy_in_this_repository_needs_approval(self):
-        path = f"matching-service/{JAVA}/matching/domain/component/MatchingItemPolicyImpl.java"
-        result = plan.classify([(path, 1)], lambda p: (DEPLOY.parent / p).read_text())
-        self.assertEqual(result["risk"], "high")
+    def test_tickets_and_access_checks_in_this_repository_need_approval(self):
+        for path in (
+            f"matching-service/{JAVA}/matching/domain/component/MatchingItemPolicyImpl.java",
+            f"matching-service/{JAVA}/matching/domain/dto/MatchingRequest.java",
+            f"chat-service/{JAVA}/chat/domain/service/chatroom/ChatRoomServiceImpl.java",
+        ):
+            with self.subTest(path):
+                result = plan.classify([(path, 1)], lambda p: (DEPLOY.parent / p).read_text())
+                self.assertEqual(result["risk"], "high")
 
     def test_large_change_needs_approval(self):
         path = f"chat-service/{JAVA}/chat/domain/service/chat/ChatService.java"
@@ -120,6 +125,11 @@ class GitDiff(unittest.TestCase):
             with mock.patch.object(plan.subprocess, "run", side_effect=lambda command, **kwargs: real_run(
                     ("git", "-C", directory) + tuple(command[1:]), **kwargs)):
                 manual = plan.make_plan(deployed, head, True)
+                backwards = plan.make_plan(head, rejected, False)
+                run("mv", "db/migrations/한글.sql", "db/migrations/b.sql")
+                renamed = plan.make_plan(deployed, commit("docs/c.md", "c"), False)
+            self.assertEqual(backwards["risk"], "high")
+            self.assertEqual(renamed["migrations"], ["db/migrations/b.sql"])
             self.assertEqual(manual["services"], list(plan.SERVICES))
             self.assertEqual(manual["migrations"], ["db/migrations/한글.sql"])
 

@@ -74,6 +74,8 @@ jobs:
       service_list: ${{ steps.plan.outputs.service_list }}
       risk: ${{ steps.plan.outputs.risk }}
       base: ${{ steps.base.outputs.sha }}
+      pipeline_changed: ${{ steps.guard.outputs.changed }}
+      tag: ${{ steps.guard.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,6 +112,19 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' }}
         run: python3 deploy/plan.py
+
+      # 분류기도 배포 대상 커밋의 것이다. 분류기를 잘못 고쳐도 승인이 빠지지 않게
+      # 배포 경로의 변경은 분류기와 따로 확인한다. 판단할 수 없으면 바뀐 것으로 본다.
+      - name: 배포 경로 변경 확인
+        id: guard
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          CHANGED=true
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- deploy .github; then CHANGED=false; fi
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+          # deploy 잡만 다시 돌려도 같은 이미지를 가리키도록 태그를 여기서 정한다.
+          echo "tag=$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   build:
     name: jar 빌드
@@ -194,9 +209,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # 태그 둘을 같이 올린다.
-      #   :latest       사람이 눈으로 볼 때 쓰는 이름
-      #   :<커밋 SHA>   실제로 배포에 쓰는 이름. 어떤 커밋이 떠 있는지가 명확하고,
-      #                 되돌릴 때 예전 SHA 를 그대로 지목할 수 있다.
+      #   :latest                  사람이 눈으로 볼 때 쓰는 이름
+      #   :<커밋 SHA>-<실행>-<시도>  실제로 배포에 쓰는 이름. 빌드마다 달라서 덮어쓰이지 않는다.
       - uses: docker/build-push-action@v6
         with:
           context: ci-context
@@ -204,7 +218,7 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:latest
-            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ needs.plan.outputs.tag }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
@@ -218,12 +232,13 @@ jobs:
           || (needs.images.result == 'skipped' && needs.plan.outputs.services == '[]'))
     runs-on: ubuntu-latest
     # 저위험이 확실할 때만 승인 없는 환경을 쓴다.
-    environment: ${{ needs.plan.outputs.risk == 'low' && 'production-auto' || 'production' }}
+    environment: ${{ needs.plan.outputs.risk == 'low' && needs.plan.outputs.pipeline_changed == 'false' && 'production-auto' || 'production' }}
     steps:
       - name: 배포 + 정상 확인 (실패 시 롤백)
         uses: appleboy/ssh-action@v1
         env:
           DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_TAG: ${{ needs.plan.outputs.tag }}
           DEPLOY_SERVICES: ${{ needs.plan.outputs.service_list }}
           # 전체를 다시 배포하는 수동 실행은 기준을 확인하지 않는다. 기록이 어긋났을 때의 복구 수단이다.
           DEPLOY_BASE: ${{ github.event_name != 'workflow_dispatch' && needs.plan.outputs.base || '' }}
@@ -231,9 +246,9 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          # 배포와 롤백이 각각 7분 넘게 걸릴 수 있다. 기본값 10분이면 롤백 도중 끊긴다.
-          command_timeout: 40m
-          envs: DEPLOY_SHA,DEPLOY_SERVICES,DEPLOY_BASE
+          # 이미지 받기 5분 + (기동 10분 + 정상 확인 8분) x 배포와 롤백. 기본값 10분이면 롤백 도중 끊긴다.
+          command_timeout: 50m
+          envs: DEPLOY_SHA,DEPLOY_SERVICES,DEPLOY_TAG,DEPLOY_BASE
           # origin/main 이 아니라 승인받은 커밋을 배포한다. 승인을 기다리는 동안
           # main 이 앞서 나갔을 수 있다.
           script: |
@@ -243,7 +258,7 @@ jobs:
             script=$(mktemp)
             trap 'rm -f "$script"' EXIT
             git show "$DEPLOY_SHA:deploy/remote-deploy.sh" > "$script"
-            bash "$script" "$DEPLOY_SHA" "$DEPLOY_SERVICES" "$DEPLOY_BASE"
+            bash "$script" "$DEPLOY_SHA" "$DEPLOY_SERVICES" "$DEPLOY_TAG" "$DEPLOY_BASE"
 
   notify:
     name: 실패 알림

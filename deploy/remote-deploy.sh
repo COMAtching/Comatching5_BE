@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # EC2 에서 실행된다. 지정한 커밋을 배포하고, 정상 확인에 실패하면 마지막 정상 상태로 되돌린다.
-#   remote-deploy.sh <커밋 SHA> "<교체할 서비스 목록>" [계획의 기준 커밋]
+#   remote-deploy.sh <커밋 SHA> "<교체할 서비스 목록>" <이미지 태그> [계획의 기준 커밋]
+#
+# 이미지 태그는 빌드마다 다르다. 커밋 SHA 만 쓰면 같은 커밋을 다시 빌드할 때 정상 이미지를
+# 덮어써 되돌릴 대상이 사라진다.
 #
 # 기준 커밋을 주면 지금 배포된 커밋과 같을 때만 진행한다. 오래된 실행을 다시 돌리면 그때의
 # 계획과 승인으로 최신 배포를 덮어쓰게 되기 때문이다.
@@ -12,7 +15,8 @@ set -euo pipefail
 
 SHA=${1:?배포할 커밋 SHA 가 필요하다}
 read -r -a TARGETS <<< "${2:-}"
-EXPECTED=${3:-}
+TAG=${3:?이미지 태그가 필요하다}
+EXPECTED=${4:-}
 
 APPS=(user-service matching-service chat-service item-service notification gateway-service)
 IMAGES=.env.images
@@ -21,8 +25,16 @@ HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-420}
 POLL_INTERVAL=${POLL_INTERVAL:-5}
 SMOKE_URL=${SMOKE_URL:-http://127.0.0.1:8080/api/public/operations}
 
+# 멈춘 명령이 SSH 제한 시간을 다 쓰면 롤백할 기회가 없다. macOS 테스트에는 timeout 이 없다.
+limit() {
+  local seconds=$1; shift
+  if command -v timeout > /dev/null; then timeout "$seconds" "$@"; else "$@"; fi
+}
+
 compose() {
-  docker compose -f docker-compose.prod.yml --env-file .env.prod --env-file "$IMAGES" "$@"
+  local seconds=30
+  case "$1" in pull) seconds=300 ;; up) seconds=${UP_TIMEOUT:-600} ;; esac
+  limit "$seconds" docker compose -f docker-compose.prod.yml --env-file .env.prod --env-file "$IMAGES" "$@"
 }
 
 # user-service -> TAG_USER_SERVICE
@@ -75,6 +87,7 @@ restore() {
 is_sha() { [[ $1 =~ ^[0-9a-f]{40}$ ]]; }
 
 is_sha "$SHA" || { echo "커밋 SHA 형식이 아니다: $SHA"; exit 1; }
+[[ $TAG =~ ^[0-9a-zA-Z._-]+$ ]] || { echo "이미지 태그 형식이 아니다: $TAG"; exit 1; }
 for app in ${TARGETS[@]+"${TARGETS[@]}"}; do
   case " ${APPS[*]} " in *" $app "*) ;; *) echo "알 수 없는 서비스: $app"; exit 1 ;; esac
 done
@@ -102,7 +115,7 @@ fi
 next=$(cat "$STATE")
 for app in ${TARGETS[@]+"${TARGETS[@]}"}; do
   name=$(tag_name "$app")
-  next=$(sed "s|^$name=.*|$name=$SHA|" <<< "$next")
+  next=$(sed "s|^$name=.*|$name=$TAG|" <<< "$next")
 done
 next=$(sed "s|^DEPLOYED_SHA=.*|DEPLOYED_SHA=$SHA|" <<< "$next")
 git reset -q --hard "$SHA"

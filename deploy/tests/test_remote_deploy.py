@@ -1,5 +1,6 @@
 """진짜 git 저장소와 가짜 docker·curl 로 remote-deploy.sh 의 성공·롤백 경로를 실행한다."""
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ APPS = ["user-service", "matching-service", "chat-service", "item-service", "not
 DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$LOG"
 bad() { [ "$FAIL_AT" = "$1" ] && { [ -n "${FAIL_ALWAYS:-}" ] || grep -q "$BAD_TAG" .env.images; }; }
+[ -n "${HANG:-}" ] && [[ " $* " = *" up "* ]] && grep -q "$BAD_TAG" .env.images && exec sleep 30
 case " $* " in
   *" pull "*)
     bad pull && exit 1
@@ -65,7 +67,7 @@ class RemoteDeploy(unittest.TestCase):
     def deploy(self, sha, services, fail_at="", base="", **extra):
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "LOG": str(self.log),
                "FAIL_AT": fail_at, "BAD_TAG": sha, "HEALTH_TIMEOUT": "0", "POLL_INTERVAL": "0", **extra}
-        return subprocess.run(["bash", str(SCRIPT), sha, services, base], cwd=self.root, env=env,
+        return subprocess.run(["bash", str(SCRIPT), sha, services, sha + "-1-1", base], cwd=self.root, env=env,
                               capture_output=True, text=True)
 
     def tags(self):
@@ -79,7 +81,8 @@ class RemoteDeploy(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tags = self.tags()
         self.assertEqual(len(tags), len(APPS))
-        self.assertEqual(tags.pop("TAG_USER_SERVICE"), self.new)
+        self.assertEqual(tags.pop("TAG_USER_SERVICE"), self.new + "-1-1")
+        self.assertEqual(self.deployed, self.new)
         self.assertEqual(set(tags.values()), {self.old})
         self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
         self.assertIn("image prune -af", self.log.read_text())
@@ -112,6 +115,11 @@ class RemoteDeploy(unittest.TestCase):
 
     def test_rollback_does_not_need_the_registry(self):
         result = self.deploy(self.new, "user-service", "health", REGISTRY_DOWN_AFTER="1")
+        self.assertIn("롤백 완료", result.stdout)
+
+    @unittest.skipUnless(shutil.which("timeout"), "timeout 명령이 없는 환경")
+    def test_hanging_start_is_rolled_back(self):
+        result = self.deploy(self.new, "user-service", HANG="1", UP_TIMEOUT="1")
         self.assertIn("롤백 완료", result.stdout)
 
     def test_stale_run_cannot_overwrite_a_newer_deploy(self):
