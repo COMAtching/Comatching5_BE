@@ -103,7 +103,8 @@
           "old": "\t\t\tassertThat(itemSoon.getQuantity()).isZero();\n\t\t\tassertThat(itemLater.getQuantity()).isEqualTo(3);\n",
           "new": ""
         }
-      ]
+      ],
+      "severity": "blocker"
     },
     {
       "id": "untested-rule",
