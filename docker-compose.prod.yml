@@ -4,14 +4,16 @@
 # 기동 방식이 둘이고, image 와 build 를 함께 적어 둔 이유가 그것이다.
 #
 #   (1) CI 배포 - GitHub Actions 가 만들어 올린 이미지를 받아 띄운다.
-#       docker compose -f docker-compose.prod.yml --env-file .env.prod pull
-#       docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build
+#       deploy/remote-deploy.sh 가 하는 일이다. 손으로 할 때는
+#       ./deploy/compose.sh pull
+#       ./deploy/compose.sh up -d --no-build
 #
 #   (2) 이 자리에서 빌드 - CI 없이 급하게 올릴 때. 소스 전체가 있어야 한다.
-#       docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+#       ./deploy/compose.sh up -d --build
 #
-# 어떤 버전이 떠 있는지는 .env.prod 의 IMAGE_TAG 가 말해준다(배포 때 CI 가 커밋
-# SHA 로 갱신한다). 되돌리려면 그 값을 예전 SHA 로 바꾸고 (1) 을 다시 하면 된다.
+# 서비스마다 떠 있는 버전은 .env.images 의 TAG_* 가 말해준다. 바뀐 서비스만 새 SHA 로
+# 갱신하므로 서비스끼리 값이 다를 수 있다. .env.prod 에 넣지 않는 이유는 그 파일이
+# 모든 앱의 env_file 이라, 한 줄만 바뀌어도 6개가 전부 재생성되기 때문이다.
 #
 # MySQL 은 RDS 라 여기 없다. Redis/MongoDB/Kafka 는 이 인스턴스의 컨테이너다.
 # 외부에 여는 포트는 게이트웨이 8080 하나뿐이다 - 나머지가 호스트에 노출되면
@@ -299,7 +301,7 @@ services:
 
   user-service:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/user-service:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/user-service:${TAG_USER_SERVICE:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile
@@ -328,7 +330,7 @@ services:
 
   matching-service:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/matching-service:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/matching-service:${TAG_MATCHING_SERVICE:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile
@@ -351,7 +353,7 @@ services:
 
   chat-service:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/chat-service:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/chat-service:${TAG_CHAT_SERVICE:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile
@@ -376,7 +378,7 @@ services:
 
   item-service:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/item-service:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/item-service:${TAG_ITEM_SERVICE:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile
@@ -399,7 +401,7 @@ services:
 
   notification:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/notification:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/notification:${TAG_NOTIFICATION:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile
@@ -424,7 +426,7 @@ services:
   # 첫 요청들이 502 로 떨어진다.
   gateway-service:
     <<: *app
-    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/gateway-service:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-ghcr.io/comatching/comatching5_be}/gateway-service:${TAG_GATEWAY_SERVICE:?deploy/compose.sh 로 실행한다}
     build:
       context: .
       dockerfile: Dockerfile

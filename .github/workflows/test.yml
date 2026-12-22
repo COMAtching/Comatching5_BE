@@ -36,6 +36,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  deploy-scripts:
+    name: 배포 스크립트 테스트
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s deploy/tests -v
+
   unit:
     name: 단위 테스트
     runs-on: ubuntu-latest

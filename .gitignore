@@ -44,6 +44,8 @@ bin/
 .env
 .env.aws
 .env.prod
+.env.images
+.deploy-state/
 .env.local
 .claudeignore
 .claude
