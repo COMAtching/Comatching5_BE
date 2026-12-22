@@ -1,4 +1,5 @@
 """진짜 git 저장소와 가짜 docker·curl 로 remote-deploy.sh 의 성공·롤백 경로를 실행한다."""
+import fcntl
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ APPS = ["user-service", "matching-service", "chat-service", "item-service", "not
 # 태그에 $BAD_TAG 가 있으면 $FAIL_AT 단계에서 실패한다. FAIL_ALWAYS 는 롤백도 실패시킨다.
 DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$LOG"
+hash_of() { grep -h -e "^TAG_$(echo "$1" | tr 'a-z-' 'A-Z_')=" -e "^$1:" .env.images docker-compose.prod.yml | cksum | cut -d' ' -f1; }
 bad() { [ "$FAIL_AT" = "$1" ] && { [ -n "${FAIL_ALWAYS:-}" ] || grep -q "$BAD_TAG" .env.images; }; }
 [ -n "${HANG:-}" ] && [[ " $* " = *" up "* ]] && grep -q "$BAD_TAG" .env.images && exec sleep 30
 case " $* " in
@@ -19,8 +21,14 @@ case " $* " in
     bad pull && exit 1
     [ -n "${REGISTRY_DOWN_AFTER:-}" ] && [ -f "$LOG.pulled" ] && exit 1
     touch "$LOG.pulled" ;;
-  *" up "*) bad up && exit 1 ;;
+  *" up "*)
+    bad up && exit 1
+    apps=${*##*--no-build}
+    for app in ${apps:-user-service chat-service}; do hash_of "$app" > "$LOG.running.$app"; done
+    [ -n "${DIE_ON_UP:-}" ] && ! grep -q "$BAD_TAG" .env.images && kill -9 $PPID ;;
+  *" config "*) echo "${!#} $(hash_of "${!#}")" ;;
   *" ps "*) echo "id-${!#}" ;;
+  " inspect "*config-hash*) app=${!#}; echo "healthy $(cat "$LOG.running.${app#id-}" 2>/dev/null)" ;;
   " inspect "*) if bad health && [ "${!#}" = id-user-service ]; then echo unhealthy; else echo healthy; fi ;;
 esac
 exit 0
@@ -86,6 +94,7 @@ class RemoteDeploy(unittest.TestCase):
         self.assertEqual(set(tags.values()), {self.old})
         self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
         self.assertIn("image prune -af", self.log.read_text())
+        self.assertFalse((self.root / ".env.images.pending").exists())
 
     def test_env_prod_is_never_modified(self):
         """모든 앱의 env_file 이라 바뀌면 6개가 전부 재생성된다."""
@@ -103,20 +112,71 @@ class RemoteDeploy(unittest.TestCase):
                 result = self.deploy(self.new, "user-service gateway-service", stage)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("롤백 완료", result.stdout)
+                self.assertFalse((self.root / ".env.images.pending").exists())
                 self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
                 self.assertEqual(set(self.tags().values()), {self.old})
                 self.assertEqual(self.deployed, self.old)
 
-    def test_mail_consumer_waits_while_user_service_is_replaced(self):
-        def steps():
-            lines = [line.split(".env.images ")[-1] for line in self.log.read_text().splitlines()]
-            return [line for line in lines if line.startswith(("stop", "up"))]
-        expected = ["stop notification", "up -d --no-build user-service", "up -d --no-build"]
-        self.deploy(self.new, "user-service", "smoke")
-        self.assertEqual(steps(), expected * 2)  # 배포와 롤백
+    def steps(self):
+        """컨테이너를 바꾸는 명령과, 전체를 띄우기 전에 정상을 확인한 서비스"""
+        lines = [line.split(".env.images ")[-1] for line in self.log.read_text().splitlines()]
         self.log.unlink()
-        self.deploy(self.new, "chat-service")
-        self.assertEqual(steps(), ["up -d --no-build"])
+        last = max((i for i, line in enumerate(lines) if line == "up -d --no-build"), default=len(lines))
+        return [line for i, line in enumerate(lines) if line.startswith(("stop", "up"))
+                or (i < last and line.startswith("inspect") and "config-hash" not in line)]
+
+    def paused(self, *apps):
+        checks = ["inspect -f {{.State.Health.Status}} id-" + app for app in apps]
+        return ["stop notification", "up -d --no-build " + " ".join(apps), *checks, "up -d --no-build"]
+
+    def test_notifications_wait_while_a_service_they_call_is_replaced(self):
+        self.assertEqual(self.deploy(self.old, "").returncode, 0)
+        self.log.unlink()
+        for app in ("user-service", "chat-service"):
+            with self.subTest(app):
+                self.deploy(self.new, app, "redirect")
+                rollback = self.steps()
+                rollback = rollback[-len(self.paused(app)):]
+                self.assertEqual(rollback, self.paused(app))
+        self.assertEqual(self.deploy(self.new, "user-service chat-service").returncode, 0)
+        self.assertEqual(self.steps(), self.paused("user-service", "chat-service"))
+
+    def test_notifications_keep_running_when_nothing_they_call_changes(self):
+        self.assertEqual(self.deploy(self.old, "").returncode, 0)
+        self.log.unlink()
+        self.assertEqual(self.deploy(self.new, "item-service gateway-service").returncode, 0)
+        self.assertEqual(self.steps(), ["up -d --no-build"])
+
+    def test_notifications_wait_when_only_compose_settings_change(self):
+        self.assertEqual(self.deploy(self.old, "").returncode, 0)
+        self.log.unlink()
+        changed = self.commit("user-service: mem_limit 896m")
+        self.git("reset", "-q", "--hard", self.old)
+        self.assertEqual(self.deploy(changed, "").returncode, 0)
+        self.assertEqual(self.steps(), self.paused("user-service"))
+
+    @unittest.skipUnless(shutil.which("flock"), "flock 명령이 없는 환경")
+    def test_overlapping_deploy_is_refused(self):
+        with open(self.root / ".git/deploy.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.deploy(self.new, "user-service")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.deploy(self.new, "user-service").returncode, 0)
+
+    def test_rollback_cut_off_midway_is_finished_by_the_next_run(self):
+        """롤백 도중 스크립트가 죽고 다음 배포의 이미지 받기까지 실패해도 컨테이너를 정상 버전으로 되돌린다."""
+        self.assertEqual(self.deploy(self.old, "").returncode, 0)
+        killed = self.deploy(self.new, "user-service", "smoke", DIE_ON_UP="1")
+        self.assertEqual(killed.returncode, -9)
+        self.assertEqual(set(self.tags().values()), {self.old})  # 태그만 보면 정상으로 보인다
+        self.log.unlink()
+        self.assertEqual(self.deploy(self.new, "chat-service", "pull").returncode, 1)
+        self.assertIn("up -d --no-build", self.steps())
+        # 되돌린 뒤에는 다시 정상 상태로 본다
+        self.deploy(self.new, "chat-service", "pull")
+        self.assertNotIn("up -d --no-build", self.steps())
 
     def test_failed_pull_leaves_containers_alone(self):
         result = self.deploy(self.new, "user-service", "pull")
