@@ -13,7 +13,10 @@ DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$LOG"
 bad() { [ "$FAIL_AT" = "$1" ] && { [ -n "${FAIL_ALWAYS:-}" ] || grep -q "$BAD_TAG" .env.images; }; }
 case " $* " in
-  *" pull "*) bad pull && exit 1 ;;
+  *" pull "*)
+    bad pull && exit 1
+    [ -n "${REGISTRY_DOWN_AFTER:-}" ] && [ -f "$LOG.pulled" ] && exit 1
+    touch "$LOG.pulled" ;;
   *" up "*) bad up && exit 1 ;;
   *" ps "*) echo "id-${!#}" ;;
   " inspect "*) if bad health && [ "${!#}" = id-user-service ]; then echo unhealthy; else echo healthy; fi ;;
@@ -21,8 +24,11 @@ esac
 exit 0
 """
 CURL = r"""#!/usr/bin/env bash
-[ "$FAIL_AT" = smoke ] && grep -q "$BAD_TAG" .env.images && exit 22
-exit 0
+if grep -q "$BAD_TAG" .env.images; then
+  [ "$FAIL_AT" = smoke ] && exit 22
+  [ "$FAIL_AT" = redirect ] && exit 0   # 3xx: curl 은 성공하고 본문은 비어 있다
+fi
+echo '[{"feature":"LOGIN"},{"feature":"SHOP_PAYMENT"}]'
 """
 
 
@@ -39,7 +45,7 @@ class RemoteDeploy(unittest.TestCase):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.git("init", "-q")
-        (self.root / ".gitignore").write_text(".env.prod\n.env.images\n.deploy-state/\n")
+        (self.root / ".gitignore").write_text(".env.prod\n.env.images\n.env.images.*\n")
         self.old = self.commit("1")
         (self.root / ".env.prod").write_text(f"SECRET=x\nIMAGE_TAG={self.old}\n")
         self.new = self.commit("2")
@@ -56,15 +62,17 @@ class RemoteDeploy(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def deploy(self, sha, services, fail_at="", **extra):
+    def deploy(self, sha, services, fail_at="", base="", **extra):
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "LOG": str(self.log),
                "FAIL_AT": fail_at, "BAD_TAG": sha, "HEALTH_TIMEOUT": "0", "POLL_INTERVAL": "0", **extra}
-        return subprocess.run(["bash", str(SCRIPT), sha, services], cwd=self.root, env=env,
+        return subprocess.run(["bash", str(SCRIPT), sha, services, base], cwd=self.root, env=env,
                               capture_output=True, text=True)
 
     def tags(self):
         lines = (self.root / ".env.images").read_text().split()
-        return dict(line.split("=") for line in lines)
+        tags = dict(line.split("=") for line in lines)
+        self.deployed = tags.pop("DEPLOYED_SHA")
+        return tags
 
     def test_success_changes_only_target_service(self):
         result = self.deploy(self.new, "user-service")
@@ -87,13 +95,38 @@ class RemoteDeploy(unittest.TestCase):
         self.assertEqual(set(self.tags().values()), {self.old})
 
     def test_every_failure_rolls_back(self):
-        for stage in ("pull", "up", "health", "smoke"):
+        for stage in ("pull", "up", "health", "smoke", "redirect"):
             with self.subTest(stage):
                 result = self.deploy(self.new, "user-service gateway-service", stage)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("롤백 완료", result.stdout)
                 self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
                 self.assertEqual(set(self.tags().values()), {self.old})
+                self.assertEqual(self.deployed, self.old)
+
+    def test_only_targets_are_pulled(self):
+        self.deploy(self.new, "chat-service")
+        pulls = [line for line in self.log.read_text().splitlines() if " pull " in line]
+        self.assertEqual(len(pulls), 1)
+        self.assertTrue(pulls[0].endswith("pull -q chat-service"))
+
+    def test_rollback_does_not_need_the_registry(self):
+        result = self.deploy(self.new, "user-service", "health", REGISTRY_DOWN_AFTER="1")
+        self.assertIn("롤백 완료", result.stdout)
+
+    def test_stale_run_cannot_overwrite_a_newer_deploy(self):
+        self.assertEqual(self.deploy(self.new, " ".join(APPS), base=self.old).returncode, 0)
+        self.log.unlink()
+        result = self.deploy(self.old, "chat-service", base=self.old)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+
+    def test_first_deploy_refuses_an_unknown_running_version(self):
+        (self.root / ".env.prod").write_text("IMAGE_TAG=latest\n")
+        self.assertEqual(self.deploy(self.new, "user-service").returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
 
     def test_failed_rollback_is_reported(self):
         result = self.deploy(self.new, "user-service", "health", FAIL_ALWAYS="1")

@@ -73,6 +73,7 @@ jobs:
       services: ${{ steps.plan.outputs.services }}
       service_list: ${{ steps.plan.outputs.service_list }}
       risk: ${{ steps.plan.outputs.risk }}
+      base: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,13 +225,15 @@ jobs:
         env:
           DEPLOY_SHA: ${{ github.sha }}
           DEPLOY_SERVICES: ${{ needs.plan.outputs.service_list }}
+          # 전체를 다시 배포하는 수동 실행은 기준을 확인하지 않는다. 기록이 어긋났을 때의 복구 수단이다.
+          DEPLOY_BASE: ${{ github.event_name != 'workflow_dispatch' && needs.plan.outputs.base || '' }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
           # 배포와 롤백이 각각 7분 넘게 걸릴 수 있다. 기본값 10분이면 롤백 도중 끊긴다.
           command_timeout: 40m
-          envs: DEPLOY_SHA,DEPLOY_SERVICES
+          envs: DEPLOY_SHA,DEPLOY_SERVICES,DEPLOY_BASE
           # origin/main 이 아니라 승인받은 커밋을 배포한다. 승인을 기다리는 동안
           # main 이 앞서 나갔을 수 있다.
           script: |
@@ -240,7 +243,7 @@ jobs:
             script=$(mktemp)
             trap 'rm -f "$script"' EXIT
             git show "$DEPLOY_SHA:deploy/remote-deploy.sh" > "$script"
-            bash "$script" "$DEPLOY_SHA" "$DEPLOY_SERVICES"
+            bash "$script" "$DEPLOY_SHA" "$DEPLOY_SERVICES" "$DEPLOY_BASE"
 
   notify:
     name: 실패 알림

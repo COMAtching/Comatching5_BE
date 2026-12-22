@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 DEPLOY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEPLOY))
@@ -54,14 +55,25 @@ class Risk(unittest.TestCase):
             f"chat-service/{JAVA}/chat/infra/controller/InternalChatPushController.java",
             "chat-service/build.gradle",
             "some-new-dir/file.txt",
+            f"user-service/{JAVA}/user/infra/controller/AuthController.java",
+            f"user-service/{JAVA}/user/domain/mail/service/EmailServiceImpl.java",
+            f"user-service/{JAVA}/user/infra/controller/FeatureController.java",
+            f"chat-service/{JAVA}/chat/brandnew/A.java",
         ):
             with self.subTest(path):
                 self.assertEqual(classify(path)["risk"], "high")
 
-    def test_internal_api_is_found_by_content(self):
+    def test_risky_code_is_found_by_content(self):
         path = f"chat-service/{JAVA}/chat/infra/controller/ReportChatEvidenceController.java"
         self.assertEqual(classify(path)["risk"], "low")
-        self.assertEqual(classify(path, content='@GetMapping("/api/internal/x")')["risk"], "high")
+        for content in ('@GetMapping("/internal/users")', "@Embeddable", "@RequireRole(MemberRole.ROLE_ADMIN)"):
+            with self.subTest(content):
+                self.assertEqual(classify(path, content=content)["risk"], "high")
+
+    def test_ticket_policy_in_this_repository_needs_approval(self):
+        path = f"matching-service/{JAVA}/matching/domain/component/MatchingItemPolicyImpl.java"
+        result = plan.classify([(path, 1)], lambda p: (DEPLOY.parent / p).read_text())
+        self.assertEqual(result["risk"], "high")
 
     def test_large_change_needs_approval(self):
         path = f"chat-service/{JAVA}/chat/domain/service/chat/ChatService.java"
@@ -93,6 +105,7 @@ class GitDiff(unittest.TestCase):
                     ("git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
                     + args, check=True, capture_output=True, text=True).stdout
 
+            real_run = subprocess.run
             run("init", "-q")
             deployed = commit("docs/a.md", "a")
             rejected = commit("db/migrations/한글.sql", "select 1;\n")
@@ -102,6 +115,16 @@ class GitDiff(unittest.TestCase):
             self.assertEqual(plan.classify(plan.read_changes(deployed, head))["risk"], "high")
             self.assertEqual(plan.classify(plan.read_changes(deployed, head))["migrations"], ["db/migrations/한글.sql"])
             self.assertEqual(plan.classify(plan.read_changes(rejected, head))["risk"], "low")
+
+            # 수동 전체 배포에서도 적용할 SQL 을 알려 준다
+            with mock.patch.object(plan.subprocess, "run", side_effect=lambda command, **kwargs: real_run(
+                    ("git", "-C", directory) + tuple(command[1:]), **kwargs)):
+                manual = plan.make_plan(deployed, head, True)
+            self.assertEqual(manual["services"], list(plan.SERVICES))
+            self.assertEqual(manual["migrations"], ["db/migrations/한글.sql"])
+
+    def test_unknown_base_warns_about_migrations(self):
+        self.assertIn("SQL 을 알 수 없다", plan.summary(plan.make_plan("", "HEAD", False), "", "b" * 40))
 
     def test_unknown_base_falls_back_to_full_deploy(self):
         self.assertEqual(plan.make_plan("0" * 40, "HEAD", False)["risk"], "high")

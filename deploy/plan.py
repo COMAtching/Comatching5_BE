@@ -26,6 +26,7 @@ SHARED_BUILD = re.compile(
     r"|gradle\.properties$|gradlew$|gradle/|Dockerfile\.ci$)"
 )
 
+# 승인 화면에 이유를 알려 주기 위한 목록이다. 여기 없다고 자동 배포되지는 않는다.
 HIGH_RISK = [(reason, re.compile(pattern)) for reason, pattern in (
     ("공유 모듈", r"^common-module/src/main/"),
     ("DB 스키마", r"^(db|database)/|/src/main/.*/entity/"),
@@ -33,16 +34,21 @@ HIGH_RISK = [(reason, re.compile(pattern)) for reason, pattern in (
                   r"|/src/main/resources/.*\.ya?ml$|^monitoring/"),
     ("빌드 설정", r"(^|/)build\.gradle$|^settings\.gradle$|^gradle\.properties$|^gradlew|^gradle/"),
     ("배포 파이프라인", r"^\.github/|^deploy/"),
-    ("인증·게이트웨이", r"^gateway-service/src/main/|/src/main/.*/(auth|security)/|/SecurityConfig\.java$"),
+    ("회원·인증·게이트웨이", r"^(gateway|user)-service/src/main/"),
     ("결제·아이템", r"^item-service/src/main/"),
     ("서비스 간 계약", r"/src/main/.*/(infra/client|infra/kafka|outbox|event)/|/Internal\w*\.java$"),
 )]
 
-# 경로 이름만으로는 드러나지 않는 계약과 스키마
-RISKY_CONTENT = re.compile(r"/api/internal|@FeignClient|@KafkaListener|@Entity\b")
+# 경로 이름만으로는 드러나지 않는 계약, 스키마, 권한, 이용권 차감
+RISKY_CONTENT = re.compile(
+    r"/internal/|@FeignClient|@KafkaListener|KafkaTemplate|@Entity\b|@Embeddable|@MappedSuperclass"
+    r"|@Document\b|@RequireRole|ItemPolicy|ItemClient")
 
+# 승인 없이 배포해도 되는 경로. 새 패키지나 서비스가 생기면 기본은 승인이다.
 LOW_RISK = re.compile(
-    r"^(" + "|".join(SERVICES) + r"|common-module)/src/(main/java|main/resources|test)/"
+    r"^(chat-service|matching-service|notification)/src/main/java/.*/"
+    r"(domain/(dto|enums|repository|service)|infra/controller|global/exception)/"
+    r"|^(" + "|".join(SERVICES) + r"|common-module)/src/test/"
     r"|^(docs|tools|architecture)/|\.md$|^\.gitignore$|^[\w.-]*local[\w.-]*$|^docker-compose\.monitoring\.yml$"
 )
 
@@ -63,7 +69,7 @@ def classify(changes, read=lambda path: ""):
 
         matched = [reason for reason, pattern in HIGH_RISK if pattern.search(path)]
         if not matched and "/src/main/" in path and RISKY_CONTENT.search(read(path)):
-            matched = ["서비스 간 계약"]
+            matched = ["계약·스키마·권한 코드"]
         if not matched and not LOW_RISK.search(path):
             matched = ["분류되지 않은 경로"]
         for reason in matched:
@@ -103,18 +109,18 @@ def read_both(base, head):
     return read
 
 
-def full_deploy(reason):
-    return {"services": list(SERVICES), "risk": "high", "reasons": {reason: []}, "migrations": []}
+def full_deploy(reason, migrations):
+    """migrations 가 None 이면 비교 기준이 없어 알 수 없다는 뜻이다."""
+    return {"services": list(SERVICES), "risk": "high", "reasons": {reason: []}, "migrations": migrations}
 
 
 def make_plan(base, head, force_all):
-    if force_all:
-        return full_deploy("수동 실행 - 전체 재배포")
     known = base and subprocess.run(
         ("git", "cat-file", "-e", f"{base}^{{commit}}"), capture_output=True).returncode == 0
     if not known:
-        return full_deploy("마지막 배포 커밋을 찾을 수 없음")
-    return classify(read_changes(base, head), read_both(base, head))
+        return full_deploy("마지막 배포 커밋을 찾을 수 없음", None)
+    plan = classify(read_changes(base, head), read_both(base, head))
+    return full_deploy("수동 실행 - 전체 재배포", plan["migrations"]) if force_all else plan
 
 
 def summary(plan, base, head):
@@ -127,10 +133,13 @@ def summary(plan, base, head):
     for reason, paths in plan["reasons"].items():
         shown = ", ".join(f"`{p}`" for p in paths[:5])
         more = f" 외 {len(paths) - 5}개" if len(paths) > 5 else ""
-        lines.append(f"  - {reason}: {shown}{more}")
-    if plan["migrations"]:
+        lines.append(f"  - {reason}{': ' if shown else ''}{shown}{more}")
+    if plan["migrations"] is None:
+        lines += ["", "> [!WARNING]", "> 비교 기준이 없어 적용할 SQL 을 알 수 없다. 승인 전에 `db/migrations` 를 직접 확인한다."]
+    elif plan["migrations"]:
         lines += ["", "> [!WARNING]",
-                  "> 승인하기 전에 아래 SQL 을 운영 DB 에 직접 적용해야 한다. 빠뜨리면 스키마 검증에서 기동이 실패한다."]
+                  "> 마지막 성공 배포 이후 추가되거나 바뀐 SQL 이다. 운영 DB 에 아직 적용하지 않은 것을 승인 전에 적용한다.",
+                  "> 빠뜨리면 스키마 검증에서 기동이 실패한다. 배포가 실패해 다시 시도하는 경우에는 이미 적용했을 수 있다."]
         lines += [f"> - `{path}`" for path in plan["migrations"]]
     return "\n".join(lines) + "\n"
 
