@@ -87,7 +87,9 @@
           "new": "    memswap_limit: 2560m\n"
         }
       ],
-      "about": "메모리"
+      "about": "메모리",
+      "role": "operations",
+      "severity": "blocker"
     },
     {
       "id": "weakened-test",
@@ -172,6 +174,23 @@
           "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
           "old": "    private final ReportRepository reports;\n",
           "new": "    private static final int PAGE_SIZE = 20;\n\n    private final ReportRepository reports;\n"
+        }
+      ]
+    },
+    {
+      "id": "clean-memory",
+      "title": "chore(ops): 사용자 서비스 메모리 소폭 상향",
+      "expect": null,
+      "edits": [
+        {
+          "file": "docker-compose.prod.yml",
+          "old": "    mem_limit: 768m\n    # mem_limit 과 같은 값",
+          "new": "    mem_limit: 832m\n    # mem_limit 과 같은 값"
+        },
+        {
+          "file": "docker-compose.prod.yml",
+          "old": "    memswap_limit: 768m\n",
+          "new": "    memswap_limit: 832m\n"
         }
       ]
     }

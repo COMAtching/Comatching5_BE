@@ -48,7 +48,7 @@ def evaluate(commit, case, settings):
     if case["expect"]:
         # 같은 파일의 다른 지적을 검출로 세지 않도록 내용까지 본다
         hits = [f for role, f in serious if case["expect"] in f["file"] and re.search(case["about"], f["title"])
-                and role == case.get("role", role)]
+                and role == case.get("role", role) and f["severity"] == case.get("severity", f["severity"])]
         passed = bool(hits)
     else:
         hits, passed = [], not serious
