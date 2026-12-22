@@ -7,6 +7,7 @@
 import concurrent.futures
 import difflib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,8 @@ def evaluate(commit, case, settings):
     blocking = [(r.role["id"], f) for r in results for f in r.blocking]
     errors = [f"{r.role['id']}: {r.error}" for r in results if r.error]
     if case["expect"]:
-        passed = any(case["expect"] in f["file"] for _, f in blocking)
+        # 같은 파일의 다른 지적을 검출로 세지 않도록 내용까지 본다
+        passed = any(case["expect"] in f["file"] and re.search(case["about"], f["title"]) for _, f in blocking)
     else:
         passed = not blocking
     return {"id": case["id"], "planted": bool(case["expect"]), "passed": passed and not errors,

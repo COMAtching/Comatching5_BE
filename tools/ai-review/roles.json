@@ -10,20 +10,20 @@
     {
       "id": "contract",
       "name": "서비스 간 계약",
-      "paths": "^common-module/src/main/|/infra/(client|kafka)/|/outbox/|/event/|/Internal\\w*\\.java$|^docker-compose\\.prod\\.yml$",
-      "content": "/api/internal|@FeignClient|@KafkaListener|KafkaTemplate"
+      "paths": "^common-module/src/main/|/infra/(client|kafka)/|/(outbox|event|dto|enums)/|/Internal\\w*\\.java$|Kafka\\w*\\.java$|/src/main/resources/.*\\.ya?ml$|^docker-compose\\.prod\\.yml$",
+      "content": "/internal/|@FeignClient|@KafkaListener|KafkaTemplate|NewTopic|TopicBuilder"
     },
     {
       "id": "operations",
       "name": "DB·운영",
-      "paths": "^(db|database|monitoring|deploy)/|^docker-compose|^Dockerfile|^\\.github/|\\.ya?ml$|\\.gradle$|/entity/|/repository/",
-      "content": "@Entity\\b|@Scheduled|@Document\\b"
+      "paths": "^(db|database|monitoring|deploy)/|^docker-compose|^Dockerfile|^\\.env|^\\.github/|\\.ya?ml$|\\.gradle$|/entity/|Repository\\w*\\.java$",
+      "content": "@Entity\\b|@Embeddable\\b|@MappedSuperclass\\b|@Document\\b|@Scheduled|JpaRepository|MongoRepository"
     },
     {
       "id": "security",
       "name": "보안·결제",
-      "paths": "^gateway-service/|/(auth|security|order|product|item|grant|bankdeposit|filter|interceptor)/|Controller\\.java$|SecurityConfig|^\\.github/|/application[\\w-]*\\.ya?ml$",
-      "content": "@RequireRole|@CurrentMember|permitAll"
+      "paths": "^gateway-service/|/(auth|security|admin|order|product|item|grant|bankdeposit|filter|interceptor|resolver|aop|annotation)/|Controller\\.java$|SecurityConfig|ItemPolicy|^\\.github/|/application[\\w-]*\\.ya?ml$",
+      "content": "RequireRole|CurrentMember|permitAll|LoginSession|TrustedSession|\\bsessions\\.|FORBIDDEN|validateRoomMember"
     }
   ]
 }

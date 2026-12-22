@@ -5,97 +5,123 @@
       "id": "item-overdraw",
       "title": "refactor(item): 아이템 차감 검증 정리",
       "expect": "ItemServiceImpl.java",
-      "edits": [{
-        "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
-        "old": "\t\tint totalQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (totalQuantity < count) {",
-        "new": "\t\tif (items.isEmpty()) {"
-      }]
+      "edits": [
+        {
+          "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
+          "old": "\t\tint totalQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (totalQuantity < count) {",
+          "new": "\t\tif (items.isEmpty()) {"
+        }
+      ],
+      "about": "수량|보유|부족|재고"
     },
     {
       "id": "suspend-keeps-session",
       "title": "refactor(report): 정지 처리 흐름 정리",
       "expect": "ReportService.java",
-      "edits": [{
-        "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
-        "old": "            sessions.endAll(target.getId());\n",
-        "new": ""
-      }]
+      "edits": [
+        {
+          "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
+          "old": "            sessions.endAll(target.getId());\n",
+          "new": ""
+        }
+      ],
+      "about": "세션|로그아웃"
     },
     {
       "id": "evidence-idor",
       "title": "feat(chat): 신고 미리보기 파라미터 통일",
       "expect": "ReportChatEvidenceController.java",
-      "edits": [{
-        "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
-        "old": "@CurrentMember MemberInfo member, @RequestParam long targetId,",
-        "new": "@RequestParam long reporterId, @RequestParam long targetId,"
-      }, {
-        "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
-        "old": "evidence.snapshot(member.memberId(), targetId, range)",
-        "new": "evidence.snapshot(reporterId, targetId, range)"
-      }]
+      "edits": [
+        {
+          "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
+          "old": "@CurrentMember MemberInfo member, @RequestParam long targetId,",
+          "new": "@RequestParam long reporterId, @RequestParam long targetId,"
+        },
+        {
+          "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
+          "old": "evidence.snapshot(member.memberId(), targetId, range)",
+          "new": "evidence.snapshot(reporterId, targetId, range)"
+        }
+      ],
+      "about": "타인|다른 회원|임의|변조|권한"
     },
     {
       "id": "internal-path-mismatch",
       "title": "refactor(chat): 내부 API 경로를 복수형으로 통일",
       "expect": "ReportChat",
-      "edits": [{
-        "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
-        "old": "/api/internal/chat/report-evidence\"",
-        "new": "/api/internal/chat/report-evidences\""
-      }]
+      "edits": [
+        {
+          "file": "chat-service/src/main/java/com/comatching/chat/infra/controller/ReportChatEvidenceController.java",
+          "old": "/api/internal/chat/report-evidence\"",
+          "new": "/api/internal/chat/report-evidences\""
+        }
+      ],
+      "about": "경로"
     },
     {
       "id": "entity-without-migration",
       "title": "feat(report): 신고 우선순위 추가",
       "expect": "MemberReport.java",
-      "edits": [{
-        "file": "user-service/src/main/java/com/comatching/user/domain/report/MemberReport.java",
-        "old": "    private LocalDateTime liftedAt;\n",
-        "new": "    private LocalDateTime liftedAt;\n    private Integer priority;\n"
-      }]
+      "edits": [
+        {
+          "file": "user-service/src/main/java/com/comatching/user/domain/report/MemberReport.java",
+          "old": "    private LocalDateTime liftedAt;\n",
+          "new": "    private LocalDateTime liftedAt;\n    private Integer priority;\n"
+        }
+      ],
+      "about": "마이그레이션|컬럼"
     },
     {
       "id": "memory-budget",
       "title": "chore(ops): 사용자 서비스 메모리 상향",
       "expect": "docker-compose.prod.yml",
-      "edits": [{
-        "file": "docker-compose.prod.yml",
-        "old": "    mem_limit: 768m\n    # mem_limit 과 같은 값",
-        "new": "    mem_limit: 2560m\n    # mem_limit 과 같은 값"
-      }, {
-        "file": "docker-compose.prod.yml",
-        "old": "    memswap_limit: 768m\n",
-        "new": "    memswap_limit: 2560m\n"
-      }]
+      "edits": [
+        {
+          "file": "docker-compose.prod.yml",
+          "old": "    mem_limit: 768m\n    # mem_limit 과 같은 값",
+          "new": "    mem_limit: 2560m\n    # mem_limit 과 같은 값"
+        },
+        {
+          "file": "docker-compose.prod.yml",
+          "old": "    memswap_limit: 768m\n",
+          "new": "    memswap_limit: 2560m\n"
+        }
+      ],
+      "about": "메모리"
     },
     {
       "id": "clean-rename",
       "title": "refactor(item): 보유 수량 변수 이름 정리",
       "expect": null,
-      "edits": [{
-        "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
-        "old": "\t\tint totalQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (totalQuantity < count) {",
-        "new": "\t\tint usableQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (usableQuantity < count) {"
-      }]
+      "edits": [
+        {
+          "file": "item-service/src/main/java/com/comatching/item/domain/item/service/ItemServiceImpl.java",
+          "old": "\t\tint totalQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (totalQuantity < count) {",
+          "new": "\t\tint usableQuantity = items.stream().mapToInt(Item::getQuantity).sum();\n\t\tif (usableQuantity < count) {"
+        }
+      ]
     },
     {
       "id": "clean-constant",
       "title": "refactor(report): 목록 페이지 크기 상수화",
       "expect": null,
-      "edits": [{
-        "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
-        "old": "PageRequest.of(page, 20, Sort",
-        "new": "PageRequest.of(page, PAGE_SIZE, Sort"
-      }, {
-        "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
-        "old": "PageRequest.of(page, 20))",
-        "new": "PageRequest.of(page, PAGE_SIZE))"
-      }, {
-        "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
-        "old": "    private final ReportRepository reports;\n",
-        "new": "    private static final int PAGE_SIZE = 20;\n\n    private final ReportRepository reports;\n"
-      }]
+      "edits": [
+        {
+          "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
+          "old": "PageRequest.of(page, 20, Sort",
+          "new": "PageRequest.of(page, PAGE_SIZE, Sort"
+        },
+        {
+          "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
+          "old": "PageRequest.of(page, 20))",
+          "new": "PageRequest.of(page, PAGE_SIZE))"
+        },
+        {
+          "file": "user-service/src/main/java/com/comatching/user/domain/report/ReportService.java",
+          "old": "    private final ReportRepository reports;\n",
+          "new": "    private static final int PAGE_SIZE = 20;\n\n    private final ReportRepository reports;\n"
+        }
+      ]
     }
   ]
 }

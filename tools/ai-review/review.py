@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -89,8 +90,15 @@ def gh_api(path, method="GET", payload=None):
     command = ["gh", "api", path, "-X", method]
     if payload is not None:
         command += ["--input", "-"]
-    output = run(*command, stdin=json.dumps(payload) if payload is not None else None)
-    return json.loads(output) if output.strip() else None
+    stdin = json.dumps(payload) if payload is not None else None
+    for delay in (2, 5, None):
+        try:
+            output = run(*command, stdin=stdin)
+            return json.loads(output) if output.strip() else None
+        except ReviewError:
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def codex_binary():
@@ -200,18 +208,23 @@ def build_prompt(role, change, files):
 
 
 def parse(text, files):
+    def require(value, kind, name):
+        if type(value) is not kind:
+            raise ReviewError(f"결과 형식 오류: {name}")
+        return value
+
     try:
-        data = json.loads(text)
-        for finding in data["findings"]:
-            if finding["severity"] not in ("blocker", "major", "minor"):
-                raise ValueError(finding["severity"])
-            for key in ("file", "title", "why", "fix"):
-                if not isinstance(finding[key], str):
-                    raise ValueError(key)
-            int(finding["line"])
-        reviewed, summary = set(data["reviewed_files"]), str(data["summary"])
-    except (ValueError, KeyError, TypeError) as error:
-        raise ReviewError(f"결과 형식 오류: {error}") from None
+        data = require(json.loads(text), dict, "최상위")
+    except ValueError:
+        raise ReviewError("결과 형식 오류: JSON 아님") from None
+    summary = require(data.get("summary"), str, "summary")
+    reviewed = {require(path, str, "reviewed_files") for path in require(data.get("reviewed_files"), list, "reviewed_files")}
+    for finding in require(data.get("findings"), list, "findings"):
+        require(finding, dict, "findings")
+        for key, kind in (("severity", str), ("file", str), ("line", int), ("title", str), ("why", str), ("fix", str)):
+            require(finding.get(key), kind, key)
+        if finding["severity"] not in ("blocker", "major", "minor"):
+            raise ReviewError(f"결과 형식 오류: 심각도 {finding['severity']}")
     missing = [path for path in files if path not in reviewed]
     if missing:
         raise ReviewError(f"검토하지 않은 파일 {len(missing)}개: {', '.join(missing[:3])}")
@@ -258,12 +271,14 @@ def review(change, settings, ask=codex, workers=None):
 
 
 def verdict(results):
+    """끝내지 못한 역할이 있으면 지적이 나왔더라도 error 다. failure 는 다시 시도하지 않기 때문이다."""
     errors = [r for r in results if r.error]
     blocking = sum(len(r.blocking) for r in results)
+    if errors:
+        found = f" (지금까지 고칠 문제 {blocking}건)" if blocking else ""
+        return "error", f"검증을 끝내지 못함: {', '.join(r.role['name'] for r in errors)}{found}"
     if blocking:
         return "failure", f"머지 전에 고칠 문제 {blocking}건"
-    if errors:
-        return "error", f"검증을 끝내지 못함: {', '.join(r.role['name'] for r in errors)}"
     if not results:
         return "success", "검증할 코드 변경 없음"
     return "success", f"{len(results)}개 관점 통과"
@@ -354,9 +369,9 @@ def load_change(pull, directory):
 
 
 def reviewable(pull, repo):
-    """포크 PR 은 누구나 열 수 있으므로 내 Mac 에서 돌리지 않는다."""
+    """포크 PR 은 누구나 열 수 있으므로 내 Mac 에서 돌리지 않는다. 비교 기준은 main 뿐이다."""
     head = pull["head"]["repo"]
-    return not pull["draft"] and head is not None and head["full_name"].lower() == repo.lower()
+    return not pull["draft"] and pull["base"]["ref"] == "main" and head is not None and head["full_name"].lower() == repo.lower()
 
 
 def process(github, pull, dry_run=False):
@@ -397,13 +412,21 @@ def poll(github, repo):
     attempts = json.loads(state_file.read_text()) if state_file.exists() else {}
     for pull in github.pulls():
         sha = pull["head"]["sha"]
-        if not reviewable(pull, repo) or attempts.get(sha, 0) >= MAX_ATTEMPTS:
+        if not reviewable(pull, repo):
             continue
-        if github.gate_state(sha) in ("success", "failure"):
-            continue
-        attempts[sha] = attempts.get(sha, 0) + 1
-        state_file.write_text(json.dumps(dict(list(attempts.items())[-200:])))
-        process(github, pull)
+        try:
+            state = github.gate_state(sha)
+            if state in ("success", "failure"):
+                continue
+            if attempts.get(sha, 0) >= MAX_ATTEMPTS:
+                if state == "pending":  # 도중에 종료된 검증이 영원히 대기로 보이지 않게 한다
+                    github.set_status(sha, GATE, "error", "검증이 중단됨. review.py --pr 로 다시 실행하세요")
+                continue
+            attempts[sha] = attempts.get(sha, 0) + 1
+            state_file.write_text(json.dumps(dict(list(attempts.items())[-200:])))
+            process(github, pull)
+        except Exception as error:  # 한 PR 의 오류가 다른 PR 을 막지 않는다
+            log(f"#{pull['number']} 오류: {error!r}")
 
 
 def main():
@@ -428,7 +451,7 @@ def main():
             return 0
         pull = github.pull(options.pr)
         if not reviewable(pull, options.repo):
-            log("초안이거나 포크에서 온 PR 은 검증하지 않는다")
+            log("초안, 포크에서 온 PR, main 이 아닌 브랜치로 가는 PR 은 검증하지 않는다")
             return 1
         return 0 if process(github, pull, options.dry_run) == "success" else 1
 
