@@ -43,12 +43,13 @@ HIGH_RISK = [(reason, re.compile(pattern)) for reason, pattern in (
 # 경로 이름만으로는 드러나지 않는 계약, 스키마, 권한 검사
 RISKY_CONTENT = re.compile(
     r"/internal/|@FeignClient|@KafkaListener|KafkaTemplate|@Entity\b|@Embeddable|@MappedSuperclass"
-    r"|@Document\b|@RequireRole|FORBIDDEN|validateRoomMember")
+    r"|@Document\b|@RequireRole|FORBIDDEN|validateRoomMember|UserBlock")
 
 # 승인 없이 배포해도 되는 경로. 새 패키지나 서비스가 생기면 기본은 승인이다.
+# enums 는 MongoDB 에 저장되는 값이라 지우거나 이름을 바꾸면 기존 문서를 읽지 못한다.
 # 컨트롤러, 채팅 서비스와 저장소, 푸시(FCM) 서비스는 접근 권한이나 세션 검사를 담고 있어 넣지 않는다.
 LOW_RISK = re.compile(
-    r"^(chat-service|notification)/src/main/java/.*/(domain/(dto|enums)|global/exception)/"
+    r"^(chat-service|notification)/src/main/java/.*/(domain/dto|global/exception)/"
     r"|^notification/src/main/java/.*/domain/service/email/"
     r"|^(" + "|".join(SERVICES) + r"|common-module)/src/test/"
     r"|^(docs|tools|architecture)/|\.md$|^\.gitignore$|^[\w.-]*local[\w.-]*$|^docker-compose\.monitoring\.yml$"

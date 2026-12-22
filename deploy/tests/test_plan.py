@@ -77,6 +77,8 @@ class Risk(unittest.TestCase):
             f"chat-service/{JAVA}/chat/domain/service/chatroom/ChatRoomServiceImpl.java",
             f"chat-service/{JAVA}/chat/domain/service/profile/ChatProfileServiceImpl.java",
             f"chat-service/{JAVA}/chat/domain/repository/ChatRoomRepository.java",
+            f"chat-service/{JAVA}/chat/domain/dto/ChatRoomResponse.java",
+            f"chat-service/{JAVA}/chat/domain/enums/MessageType.java",
             f"notification/{JAVA}/notification/domain/service/fcm/FCMService.java",
             f"notification/{JAVA}/notification/infra/controller/FCMController.java",
         ):
