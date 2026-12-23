@@ -61,8 +61,12 @@ class ItemUsageTransaction {
 	}
 
 	private ItemUsage find(Long memberId, String requestId) {
-		ItemUsage usage = usages.findForUpdate(requestId).orElse(null);
-		if (usage != null && !usage.getMemberId().equals(memberId)) {
+		// 없는 번호를 잠금 조회하면 MySQL 이 빈 구간을 잠가 다른 회원의 INSERT 와 교착된다. 있을 때만 잠근다.
+		if (!usages.existsById(requestId)) {
+			return null;
+		}
+		ItemUsage usage = usages.findForUpdate(requestId).orElseThrow();
+		if (!usage.getMemberId().equals(memberId)) {
 			throw new BusinessException(GeneralErrorCode.INVALID_INPUT_VALUE, "다른 회원의 차감 요청 번호입니다.");
 		}
 		return usage;

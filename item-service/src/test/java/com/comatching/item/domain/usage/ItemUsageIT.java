@@ -35,6 +35,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -48,8 +49,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.comatching.common.aop.AopForTransaction;
 import com.comatching.common.aop.DistributedLockAspect;
 import com.comatching.common.domain.enums.ItemType;
+import com.comatching.common.dto.item.ItemConsumption;
 import com.comatching.common.exception.handler.GlobalExceptionHandler;
 import com.comatching.item.domain.item.entity.Item;
+import com.comatching.item.domain.item.enums.ItemHistoryType;
 import com.comatching.item.domain.item.repository.ItemRepository;
 import com.comatching.item.domain.item.service.ItemHistoryService;
 import com.comatching.item.domain.item.service.ItemHistoryServiceImpl;
@@ -104,6 +107,7 @@ class ItemUsageIT {
 	@Autowired ItemUsageRepository usageRepository;
 	@Autowired ItemRepository itemRepository;
 	@Autowired JdbcTemplate jdbc;
+	@MockitoSpyBean ItemHistoryService histories;
 
 	MockMvc mvc;
 	long member;
@@ -253,6 +257,51 @@ class ItemUsageIT {
 		} finally {
 			executor.shutdownNow();
 		}
+	}
+
+	@Test
+	@DisplayName("기록이 하나도 없을 때 여러 회원이 동시에 차감해도 서로 막지 않는다")
+	void differentMembersDoNotDeadlock() throws Exception {
+		var executor = Executors.newFixedThreadPool(8);
+		try {
+			for (int round = 0; round < 10; round++) {
+				usageRepository.deleteAllInBatch(); // 배포 직후처럼 모든 요청 번호가 같은 인덱스 구간에 들어간다
+				List<Callable<Void>> calls = new ArrayList<>();
+				for (int i = 0; i < 8; i++) {
+					setUp();
+					give(1, 2);
+					long eachMember = member;
+					calls.add(() -> {
+						usages.use(eachMember, UUID.randomUUID().toString(),
+							List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1)));
+						return null;
+					});
+				}
+				for (var result : executor.invokeAll(calls, 20, TimeUnit.SECONDS)) {
+					result.get();
+				}
+				assertThat(usageRepository.count()).isEqualTo(8);
+			}
+		} finally {
+			executor.shutdownNow();
+		}
+	}
+
+	@Test
+	@DisplayName("환불 도중 실패하면 아무것도 지급하지 않고, 다시 요청하면 차감한 만큼만 돌려준다")
+	void refundIsAllOrNothing() throws Exception {
+		give(1, 2);
+		use(BOTH).andExpect(status().isOk());
+		doThrow(new IllegalStateException("두 번째 품목 실패")).doCallRealMethod().when(histories)
+			.saveHistory(eq(member), eq(ItemType.OPTION_TICKET), eq(ItemHistoryType.REFUND), anyInt(), any());
+
+		assertThatThrownBy(() -> usages.refund(member, request)).hasMessage("두 번째 품목 실패");
+		assertInventory(0, 0);
+		assertThat(history("REFUND")).isZero();
+		assertThat(usageRepository.findById(request).orElseThrow().getStatus()).isEqualTo(ItemUsageStatus.USED);
+
+		usages.refund(member, request);
+		assertInventory(1, 2);
 	}
 
 	@Test

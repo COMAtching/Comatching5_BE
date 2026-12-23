@@ -66,7 +66,7 @@ public class MatchingTicketService {
                 requestRefund(memberId, requestId, 0);
             }
         } catch (RuntimeException e) {
-            log.error("환불 시작을 기록하지 못함. 기한이 지나면 스케줄러가 환불한다. memberId={} requestId={}",
+            log.error("환불 상태를 저장하지 못함. 기한이 지나면 스케줄러가 이어서 환불한다. memberId={} requestId={}",
                     memberId, requestId, e);
         }
     }
@@ -90,8 +90,9 @@ public class MatchingTicketService {
             String error = e.getClass().getSimpleName() + ": " + e.getMessage();
             usages.scheduleRetry(requestId, LocalDateTime.now().plusSeconds(delaySeconds),
                     error.substring(0, Math.min(error.length(), 500)));
-            log.warn("이용권 환불 재시도 예약. memberId={} requestId={} delaySeconds={}",
-                    memberId, requestId, delaySeconds, e);
+            // 장애가 이어지면 매초 남을 수 있어 스택은 남기지 않는다.
+            log.warn("이용권 환불 재시도 예약. memberId={} requestId={} delaySeconds={} error={}",
+                    memberId, requestId, delaySeconds, error);
             return false;
         }
         usages.markRefunded(requestId, LocalDateTime.now());

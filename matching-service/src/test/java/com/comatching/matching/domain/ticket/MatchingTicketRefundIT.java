@@ -28,6 +28,8 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -85,6 +87,7 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     @MockitoBean MatchingProcessor processor;
     @MockitoBean FeatureGate features;
     @MockitoBean RedissonClient redis;
+    @MockitoSpyBean MatchingOutboxService outboxService;
 
     @BeforeEach
     void setUp() throws InterruptedException {
@@ -192,6 +195,10 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     @DisplayName("처리 중 서버가 종료된 매칭은 기한이 지난 뒤에만 환불한다")
     void refundsAbandonedMatchAfterDeadline() {
         String requestId = tickets.start(1L);
+        LocalDateTime deadline = only().getNextAttemptAt();
+        assertThat(deadline).isEqualTo(only().getCreatedAt().plusSeconds(60));
+        assertThat(usages.findOverdue(deadline.minusNanos(1_000), Limit.of(10))).isEmpty();
+        assertThat(usages.findOverdue(deadline, Limit.of(10))).hasSize(1);
 
         tickets.refundOverdue();
         verify(itemClient, never()).refundUsage(any(), any());
@@ -224,17 +231,36 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     }
 
     @Test
-    @DisplayName("스케줄러가 조회한 직후 완료된 매칭은 환불하지 않는다")
-    void completedMatchCannotBeClaimed() {
-        String requestId = tickets.start(1L);
+    @DisplayName("스케줄러가 조회한 뒤에 완료된 매칭은 환불하지 않는다")
+    void doesNotRefundMatchCompletedAfterLookup() {
+        String first = tickets.start(1L);
+        String second = tickets.start(5L);
         makeOverdue();
-        LocalDateTime now = LocalDateTime.now();
-        assertThat(usages.findOverdue(now, Limit.of(10))).hasSize(1);
+        jdbc.update("UPDATE matching_ticket_usage SET next_attempt_at = ? WHERE request_id = ?",
+                LocalDateTime.now().minusMinutes(1), first);
+        willAnswer(call -> { // 두 건을 함께 조회한 뒤 첫 번째를 환불하는 사이에 두 번째 매칭이 끝난다
+            recorder.record(second, 5L, 2L, REQUEST);
+            return null;
+        }).given(itemClient).refundUsage(1L, first);
 
-        recorder.record(requestId, 1L, 2L, REQUEST);
+        tickets.refundOverdue();
 
-        assertThat(usages.claimOverdue(requestId, now, now.plusSeconds(30))).isZero();
-        assertThat(only().getStatus()).isEqualTo(COMPLETED);
+        verify(itemClient).refundUsage(1L, first);
+        verify(itemClient, never()).refundUsage(5L, second);
+        assertThat(usages.findById(second).orElseThrow().getStatus()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    @DisplayName("이벤트 저장이 실패하면 이력과 사용 완료도 남기지 않고 환불한다")
+    void refundsWhenOutboxFails() {
+        willThrow(new IllegalStateException("outbox down")).given(AopTestUtils.<MatchingOutboxService>getTargetObject(outboxService)).enqueue(any());
+
+        assertThatThrownBy(() -> matching.match(1L, REQUEST)).isInstanceOf(RuntimeException.class);
+
+        assertThat(histories.count()).isZero();
+        assertThat(outbox.count()).isZero();
+        verify(itemClient).refundUsage(1L, only().getRequestId());
+        assertThat(only().getStatus()).isEqualTo(REFUNDED);
     }
 
     @Test
@@ -263,9 +289,9 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
         assertThat(matching.match(1L, REQUEST).memberId()).isEqualTo(3L);
 
         assertThat(histories.findAll()).extracting(MatchingHistory::getPairKey)
-                .containsExactlyInAnyOrder("1:2", "1:3");
+                .containsExactlyInAnyOrder(MatchingHistory.pairKeyOf(1L, 2L), MatchingHistory.pairKeyOf(1L, 3L));
         Long matchingId = histories.findAll().stream()
-                .filter(history -> history.getPairKey().equals("1:3")).findFirst().orElseThrow().getId();
+                .filter(history -> history.getPartnerId().equals(3L)).findFirst().orElseThrow().getId();
         assertThat(outbox.findAll()).singleElement().satisfies(event ->
                 assertThat(new ObjectMapper().readValue(event.getPayload(), MatchingSuccessEvent.class))
                         .isEqualTo(new MatchingSuccessEvent(matchingId, 1L, 3L)));
@@ -332,10 +358,12 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
         scheduler.measure();
         assertThat(meters.get("matching.ticket.refund.wait.seconds").gauge().value()).isBetween(1200.0, 1260.0);
 
-        jdbc.update("UPDATE matching_ticket_usage SET status = 'REFUND_PENDING'");
+        jdbc.update("UPDATE matching_ticket_usage SET status = 'REFUND_PENDING', next_attempt_at = ?",
+                LocalDateTime.now().plusMinutes(1)); // 다음 재시도를 기다리는 건
         scheduler.measure();
         assertThat(meters.get("matching.ticket.refund.wait.seconds").gauge().value()).isBetween(1200.0, 1260.0);
 
+        makeOverdue();
         scheduler.refundOverdue();
         scheduler.measure();
         verify(itemClient).refundUsage(1L, requestId);
