@@ -117,18 +117,22 @@ def added_lines(diff):
             number += 1
 
 
+def is_deleted(diff):
+    return "\ndeleted file mode" in diff
+
+
 def sql_changes(change):
     """모델의 판단과 관계없이 알려 주는 SQL 변경"""
     changes = []
     for path, diff in change.diffs.items():
-        if not path.endswith(".sql") or "\ndeleted file mode" in diff:
+        if not path.endswith(".sql") or is_deleted(diff):
             continue
         added = list(added_lines(diff))
         if "\nnew file mode" not in diff:
             changes.append({"file": path, "line": added[0][0] if added else 1, "what": "이미 있던 SQL 파일을 고쳤습니다.",
                             "why": "운영 DB에 이미 적용한 SQL이라면 고친 내용은 저절로 반영되지 않습니다."})
         elif match := DESTRUCTIVE.search(sql := "\n".join(text.split("--")[0] for _, text in added)):  # 여러 줄로 나눠 써도 찾는다
-            changes.append({"file": path, "line": added[sql.count("\n", 0, match.start())][0], "what": "이미 있는 데이터나 열을 지우거나 바꾸는 SQL입니다.",
+            changes.append({"file": path, "line": added[sql.count("\n", 0, match.start())][0], "what": f"이미 있는 테이블이나 데이터를 바꾸는 SQL 명령({' '.join(match[0].upper().split())})이 있습니다.",
                             "why": "배포를 되돌려도 DB 변경은 되돌아가지 않습니다."})
     if len(changes) > MAX_SQL_SHOWN:
         last = changes[MAX_SQL_SHOWN - 1]
@@ -197,8 +201,12 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, aut
         if SECRET.search(file):  # 이름을 자르기 전에 전체 경로로 검사한다
             return "(파일 이름에 비밀값이 있어 표시하지 않음)"
         name = code(file.rsplit("/", 1)[-1] + ":" + str(line))
-        exists = file in change.diffs and "\ndeleted file mode" not in change.diffs[file]
+        exists = file in change.diffs and not is_deleted(change.diffs[file])
         return f"[{name}](https://github.com/{repo}/blob/{sha}/{quote(file)}#L{line})" if exists else name
+
+    def links(item):
+        more = f" 외 {len(item['places']) - MAX_PLACES}곳" if len(item["places"]) > MAX_PLACES else ""
+        return ", ".join(link(*place) for place in item["places"][:MAX_PLACES]) + more
 
     def of(kind):
         return [i for i in digest.items if i["kind"] == kind] if digest else []
@@ -207,9 +215,9 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, aut
     gate = {"success": "통과", "failure": "실패 (blocker가 있으면 실패)", "error": "미완료"}[state]
     lines = [MARKER, f"## AI 검증 결과: {result}", "", f"**AI 게이트:** {gate} · **검증한 커밋:** `{sha[:10]}`"]
     if blocks > 1:
-        lines += ["", f"이 PR은 커밋 {blocks}개가 연속으로 게이트에서 막혔습니다."]
+        lines += ["", f"마지막 통과 이후 커밋 {blocks}개가 게이트에서 막혔습니다."]
     if failed := ", ".join(r.role["name"] for r in results if r.error):
-        lines += ["", f"끝내지 못한 검증자: {failed}. 같은 커밋은 자동으로 두 번까지 시도합니다."]
+        lines += ["", f"끝내지 못한 검증자: {failed}." + (" 같은 커밋은 자동으로 두 번까지 시도합니다." if state == "error" else "")]
     if auto_merge:
         lines += ["", "필수 테스트가 통과하면 자동으로 머지됩니다. PR을 초안으로 바꾸면 머지되지 않습니다."]
     if digest_failed:
@@ -219,12 +227,11 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, aut
         if of(kind):
             lines += ["", f"### {title}"]
         for index, item in enumerate(of(kind), 1):
-            more = f" 외 {len(item['places']) - MAX_PLACES}곳" if len(item["places"]) > MAX_PLACES else ""
             lines += ["", f"**{index}. {line_of(item['title'])}**",
                       f"- **누가 겪나:** {line_of(item['impact'])}",
                       f"- **언제:** {line_of(item['when'])}",
                       f"- **해결 방법:** {line_of(item['fix'])}",
-                      f"- **위치:** {', '.join(link(*place) for place in item['places'][:MAX_PLACES])}{more}",
+                      f"- **위치:** {links(item)}",
                       f"- **등급과 검증자:** {item['severity']} · {', '.join(item['roles'])}"]
     if changes := sql_changes(change) + (digest.changes if digest else []):
         lines += ["", "### 규칙과 데이터 변경"]
@@ -234,7 +241,7 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, aut
     for kind, title in (("other", "그 밖의 지적"), ("test", "테스트 지적")):
         if of(kind):
             lines += details(f"{title} {len(of(kind))}개", [
-                f"- **{line_of(i['title'])}** {line_of(i['impact'])} {line_of(i['when'])} 해결 방법: {line_of(i['fix'])}" for i in of(kind)])
+                f"- **{line_of(i['title'])}** {line_of(i['impact'])} {line_of(i['when'])} 해결 방법: {line_of(i['fix'])} 위치: {links(i)}" for i in of(kind)])
 
     body = "\n".join(lines)
     if len(body) > MAX_COMMENT:
