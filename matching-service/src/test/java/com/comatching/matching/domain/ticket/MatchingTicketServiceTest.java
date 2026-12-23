@@ -6,6 +6,7 @@ import static org.mockito.BDDMockito.*;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -67,6 +68,14 @@ class MatchingTicketServiceTest {
 
         assertThatCode(() -> tickets.refund(1L, "request")).doesNotThrowAnyException();
         verifyNoInteractions(itemClient);
+    }
+
+    @Test
+    @DisplayName("환불 재시도 간격은 두 배씩 늘고 60초를 넘지 않는다")
+    void retryDelayDoublesUpToOneMinute() {
+        assertThat(IntStream.range(0, 9).mapToLong(MatchingTicketService::retryDelaySeconds))
+                .containsExactly(1L, 2L, 4L, 8L, 16L, 32L, 60L, 60L, 60L);
+        assertThat(MatchingTicketService.retryDelaySeconds(1_000)).isEqualTo(60);
     }
 
     private void failDeductWith(RuntimeException e) {

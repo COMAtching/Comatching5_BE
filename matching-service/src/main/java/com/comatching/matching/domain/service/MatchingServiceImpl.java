@@ -43,7 +43,6 @@ public class MatchingServiceImpl implements MatchingService {
 
     @Override
     public MatchingResponse match(Long memberId, MatchingRequest request) {
-        features.requireOpen(Feature.MATCHING);
         request.validateMbtiPreference();
 
         // @DistributedLock 은 트랜잭션까지 열어 외부 호출 내내 DB 커넥션을 잡고, 커밋 실패를
@@ -65,6 +64,8 @@ public class MatchingServiceImpl implements MatchingService {
     }
 
     private MatchingResponse matchWithTicket(Long memberId, MatchingRequest request) {
+        // 락을 기다리는 사이 운영자가 매칭을 종료했을 수 있으므로 락을 잡은 뒤에 확인한다.
+        features.requireOpen(Feature.MATCHING);
         ProfileResponse myProfile = memberClient.getProfile(memberId);
         validateAgeLimitRequest(request);
 

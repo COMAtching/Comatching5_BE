@@ -28,6 +28,7 @@ import com.comatching.common.dto.member.ProfileTagDto;
 import com.comatching.common.exception.BusinessException;
 import com.comatching.common.exception.code.ErrorCode;
 import com.comatching.common.exception.code.GeneralErrorCode;
+import com.comatching.common.operations.Feature;
 import com.comatching.matching.domain.component.MatchingItemPolicy;
 import com.comatching.matching.domain.component.MatchingProcessor;
 import com.comatching.matching.domain.dto.MatchingRequest;
@@ -279,6 +280,21 @@ class MatchingServiceImplTest {
 
 			verifyNoInteractions(memberClient, tickets);
 			verify(lock, never()).unlock();
+		}
+
+		@Test
+		@DisplayName("락을 기다리는 사이 매칭이 종료되면 차감하지 않는다")
+		void shouldCheckFeatureAfterAcquiringLock() throws InterruptedException {
+			willThrow(new BusinessException(GeneralErrorCode.FEATURE_CLOSED))
+				.given(features).requireOpen(Feature.MATCHING);
+
+			assertMatchFailsWith(GeneralErrorCode.FEATURE_CLOSED);
+
+			var order = inOrder(lock, features);
+			order.verify(lock).tryLock(anyLong(), any());
+			order.verify(features).requireOpen(Feature.MATCHING);
+			order.verify(lock).unlock();
+			verifyNoInteractions(tickets);
 		}
 
 		@Test

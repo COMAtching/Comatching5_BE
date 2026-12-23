@@ -67,6 +67,10 @@ public interface MatchingTicketUsageRepository extends JpaRepository<MatchingTic
             """)
     List<MatchingTicketUsage> findOverdue(LocalDateTime now, Limit limit);
 
-    @Query("SELECT MIN(u.createdAt) FROM MatchingTicketUsage u WHERE u.status = REFUND_PENDING")
-    LocalDateTime findOldestRefundPendingSince();
+    /** 스케줄러가 아직 가져가지 못한 만료 건도 회원에게는 환불이 늦어지는 것이므로 함께 센다. */
+    @Query("""
+            SELECT MIN(u.createdAt) FROM MatchingTicketUsage u
+            WHERE u.status = REFUND_PENDING OR (u.status = IN_PROGRESS AND u.nextAttemptAt <= :now)
+            """)
+    LocalDateTime findOldestUnrefundedSince(LocalDateTime now);
 }

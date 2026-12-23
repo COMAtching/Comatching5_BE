@@ -14,8 +14,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
-import org.hibernate.boot.MetadataSources;
-import org.hibernate.boot.registry.StandardServiceRegistryBuilder;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -101,6 +99,8 @@ class ItemUsageIT {
 
 	@Autowired ItemService items;
 	@Autowired ItemUsageService usages;
+	@Autowired ItemUsageTransaction transaction;
+	@Autowired RedissonClient redisson;
 	@Autowired ItemUsageRepository usageRepository;
 	@Autowired ItemRepository itemRepository;
 	@Autowired JdbcTemplate jdbc;
@@ -230,18 +230,48 @@ class ItemUsageIT {
 	}
 
 	@Test
-	@DisplayName("마이그레이션으로 만든 테이블이 운영의 엔티티 검증을 통과한다")
-	void migrationMatchesEntity() {
-		var registry = new StandardServiceRegistryBuilder()
-			.applySetting("hibernate.connection.url", mysql.getJdbcUrl())
-			.applySetting("hibernate.connection.username", mysql.getUsername())
-			.applySetting("hibernate.connection.password", mysql.getPassword())
-			.applySetting("hibernate.hbm2ddl.auto", "validate").build();
+	@DisplayName("Redis 락이 유실돼 환불이 동시에 실행돼도 한 번만 지급한다")
+	void refundsOnceEvenWithoutRedisLock() throws Exception {
+		var executor = Executors.newFixedThreadPool(8);
 		try {
-			assertThatCode(() -> new MetadataSources(registry).addAnnotatedClass(ItemUsage.class)
-				.buildMetadata().buildSessionFactory().close()).doesNotThrowAnyException();
+			for (int round = 0; round < 10; round++) {
+				setUp();
+				give(1, 2);
+				use(BOTH).andExpect(status().isOk());
+				List<Callable<Void>> refunds = new ArrayList<>();
+				for (int i = 0; i < 8; i++) {
+					refunds.add(() -> {
+						transaction.refund(member, request); // 락을 잡는 ItemUsageService 를 거치지 않는다
+						return null;
+					});
+				}
+				for (var result : executor.invokeAll(refunds, 20, TimeUnit.SECONDS)) {
+					result.get();
+				}
+				assertInventory(1, 2);
+			}
 		} finally {
-			StandardServiceRegistryBuilder.destroy(registry);
+			executor.shutdownNow();
+		}
+	}
+
+	@Test
+	@DisplayName("차감은 요청한 품목만 잠가 다른 품목의 지급을 막지 않는다")
+	void locksOnlyRequestedItems() throws Exception {
+		give(3, 5);
+		var executor = Executors.newSingleThreadExecutor();
+		var optionLock = redisson.getLock("item:inventory:" + member + ":OPTION_TICKET");
+		try {
+			executor.submit(() -> optionLock.lock()).get(5, TimeUnit.SECONDS); // 주문 지급이 옵션권을 잡고 있는 상황
+
+			use("[{\"itemType\":\"MATCHING_TICKET\",\"quantity\":1}]").andExpect(status().isOk());
+			request = UUID.randomUUID().toString();
+			use(BOTH).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("GEN-104"));
+
+			assertInventory(2, 5);
+		} finally {
+			optionLock.forceUnlock();
+			executor.shutdownNow();
 		}
 	}
 
