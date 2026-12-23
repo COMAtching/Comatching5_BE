@@ -180,6 +180,26 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     }
 
     @Test
+    @DisplayName("나이 제한에 맞는 후보가 없으면 매칭권과 옵션권을 같은 요청 번호로 한 번만 환불한다")
+    void shouldRefundAndThrowWhenNoCandidateByAgeLimit() {
+        var request = new MatchingRequest(null, null, null, null, false, null, 22, 24);
+        given(processor.process(eq(1L), any(), eq(request)))
+                .willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
+
+        assertThatThrownBy(() -> matching.match(1L, request))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        e -> assertThat(e.getErrorCode()).isEqualTo(MatchingErrorCode.NO_MATCHING_CANDIDATE));
+
+        var usage = only();
+        var calls = inOrder(itemClient);
+        calls.verify(itemClient).useItems(1L, usage.getRequestId(), List.of(
+                new ItemConsumption(ItemType.MATCHING_TICKET, 1), new ItemConsumption(ItemType.OPTION_TICKET, 1)));
+        calls.verify(itemClient).refundUsage(1L, usage.getRequestId());
+        verifyNoMoreInteractions(itemClient);
+        assertThat(usage.getStatus()).isEqualTo(REFUNDED);
+    }
+
+    @Test
     @DisplayName("환불도 실패하면 원래 오류를 돌려주고, item-service 가 살아나면 스케줄러가 환불한다")
     void schedulerRefundsAfterItemServiceRecovers() {
         given(processor.process(any(), any(), any()))

@@ -131,6 +131,7 @@ class OrderGrantBoundaryIT {
 
 	@Autowired AdminPaymentService admin;
 	@Autowired OrderGrantDispatcher worker;
+	@Autowired RedissonClient redisson;
 	@Autowired OrderRepository orders;
 	@Autowired OrderGrantLedgerRepository ledger;
 	@Autowired ItemService items;
@@ -203,6 +204,50 @@ class OrderGrantBoundaryIT {
 		assertThat(count("order_grant_ledger", member)).isZero();
 		assertThat(count("item", member)).isOne();
 		assertThat(count("item_history", member)).isOne();
+	}
+
+	@Test
+	void inventoryLockTimeoutKeepsAttemptPendingAndDispatchesNextOrder() throws Exception {
+		long member = 901;
+		long id = newOrder(member);
+		long nextId = newOrder(902);
+		admin.approvePurchase(id, 900L);
+		admin.approvePurchase(nextId, 900L);
+		int attempt = admin.getGrant(id).attempt();
+
+		var optionLock = redisson.getLock("item:inventory:" + member + ":OPTION_TICKET");
+		var pool = Executors.newSingleThreadExecutor();
+		try {
+			assertThat(optionLock.tryLock()).isTrue();
+			// 같은 스레드에서는 재진입할 수 있으므로 워커를 다른 스레드에서 실행한다.
+			pool.submit(worker::dispatch).get(20, TimeUnit.SECONDS);
+
+			var pending = admin.getGrant(id);
+			assertThat(pending.status()).isEqualTo(OrderStatus.APPROVED);
+			assertThat(pending.grantStatus()).isEqualTo(GrantStatus.PENDING);
+			assertThat(pending.attempt()).isEqualTo(attempt);
+			for (var table : List.of("order_grant_ledger", "item", "item_history")) {
+				assertThat(count(table, member)).as(table).isZero();
+			}
+			assertThat(grantEventCount(id)).isZero();
+			assertThat(admin.getGrant(nextId).grantStatus()).isEqualTo(GrantStatus.GRANTED);
+		} finally {
+			pool.shutdownNow();
+			if (optionLock.isHeldByCurrentThread()) {
+				optionLock.unlock();
+			}
+		}
+
+		worker.dispatch();
+		var granted = admin.getGrant(id);
+		assertThat(granted.grantStatus()).isEqualTo(GrantStatus.GRANTED);
+		assertThat(granted.attempt()).isEqualTo(attempt);
+		worker.dispatch();
+		for (var table : List.of("order_grant_ledger", "item", "item_history")) {
+			assertThat(count(table, member)).as(table).isEqualTo(2);
+		}
+		assertThat(jdbc.queryForObject("SELECT SUM(quantity) FROM item WHERE member_id=?", Integer.class, member)).isEqualTo(3);
+		assertThat(grantEventCount(id)).isOne();
 	}
 
 	@Test
