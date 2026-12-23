@@ -152,12 +152,12 @@ def plan(risk="high", migrations=(), services=("item-service",)):
             "migrations": list(migrations)}
 
 
-def item(*ids, kind="know", advice="accept", **extra):
-    return {"ids": list(ids), "kind": kind, "advice": advice, "title": "쉬운 제목", "impact": "영향", "when": "상황", "reason": "이유", **extra}
+def item(*ids, kind="other", **extra):
+    return {"ids": list(ids), "kind": kind, "title": "쉬운 제목", "impact": "영향", "when": "상황", "fix": "고치는 법", **extra}
 
 
 class Report(Base):
-    """책임자가 이 댓글만 보고 결정한다. 심각한 것을 숨기거나 안전해 보이게 하면 안 된다."""
+    """책임자가 이 댓글을 읽고 스스로 판단한다. 사실만 적고, 심각한 것을 숨기지 않는다."""
 
     def setUp(self):
         super().setUp()
@@ -168,74 +168,88 @@ class Report(Base):
         return self.review(self.change(CHAT), lambda prompt, *_: answer([CHAT], *(
             found if any((review.HERE / f"prompts/{role}.md").read_text() in prompt for role in roles) else ())))
 
-    def body(self, results, *items, checks=(), change=None, blocks=0, ask=None):
+    def body(self, results, *items, changes=(), change=None, blocks=0, ask=None):
         change = change or self.change(CHAT)
         change.plan = change.plan or plan()
-        ask = ask or (lambda *_: json.dumps({"items": list(items), "code_checks": list(checks)}))
+        ask = ask or (lambda *_: json.dumps({"items": list(items), "changes": list(changes)}))
         digest, failed = review.summarize(change, results, self.settings, ask)
         state = review.verdict(results)[0]
-        return report.render(change, results, state, digest, failed, blocks, "a" * 40, REPO, 7)
+        return report.render(change, results, state, digest, failed, blocks, "a" * 40, REPO)
 
     @staticmethod
     def top(body):
         return body.split("<details>")[0]
 
-    def test_clean_change_can_be_merged_without_reading_code(self):
-        conclusion, body = self.body(self.results())
-        self.assertEqual(conclusion, "머지해도 됩니다")
-        self.assertIn("🟢", body)
-        self.assertIn("**코드 볼 필요:** 없음", body)
+    def test_comment_states_facts_without_telling_what_to_do(self):
+        change = self.change(CHAT, "tools/ai-review/review.py", "docker-compose.prod.yml")
+        change.diffs["db/a.sql"] = "diff --git\nnew file mode 100644\n@@ -0,0 +1 @@\n+DROP TABLE a;"
+        change.plan = plan(migrations=["db/a.sql"])
 
-    def test_minor_facts_are_folded_but_kept(self):
+        def crash(*_):
+            raise review.ReviewError("x")
+        unplanned = self.change(CHAT)
+        bodies = [self.body(self.results(), change=change), self.body(self.results(finding()), item(1, kind="main"), change=change),
+                  self.body(self.results(finding("blocker")), item(1), change=change, blocks=3), self.body(self.results(finding()), ask=crash),
+                  self.body(self.review(self.change(CHAT), lambda *_: "")),
+                  report.render(unplanned, [], "success", None, False, 0, "a" * 40, REPO, True)]
+        for result, body in bodies:
+            for phrase in ("하세요", "마세요", "해도 됩니다", "볼 필요", "추천", "하실 일", "결정할", "확인할 곳", "🟢", "🟡", "🔴"):
+                self.assertNotIn(phrase, body)
+                self.assertNotIn(phrase, result)
+
+    def test_heading_counts_findings_by_severity(self):
+        self.assertEqual(self.body(self.results())[0], "지적 없음")
+        result, body = self.body(self.results(finding(), finding("minor"), finding("blocker")), item(1), item(2))
+        self.assertEqual(result, "blocker 1 · major 1 · minor 1")
+        self.assertIn("## AI 검증 결과: blocker 1 · major 1 · minor 1", body)
+        self.assertIn("**AI 게이트:** 실패", body)
+
+    def test_other_facts_are_folded_but_kept(self):
         _, body = self.body(self.results(finding()), item(1))
-        self.assertIn("🟢", body)
+        self.assertIn("**AI 게이트:** 통과", body)
         self.assertNotIn("쉬운 제목", self.top(body))
         self.assertIn("쉬운 제목", body)
         self.assertIn("major · 제목", body)
 
-    def test_decision_is_shown_first(self):
-        conclusion, body = self.body(self.results(finding()), item(1, kind="decide", advice="later"))
-        self.assertEqual(conclusion, "머지 전에 결정할 것 1개")
-        self.assertIn("🟡", body)
-        self.assertIn("머지하고 다음 PR에서 고치기", self.top(body))
+    def test_main_finding_shows_everything_needed_to_judge(self):
+        top = self.top(self.body(self.results(finding()), item(1, kind="main"))[1])
+        for text in ("### 주요 지적", "쉬운 제목", "영향", "상황", "고치는 법", f"/blob/{'a' * 40}/{CHAT}#L3", "major · 정확성"):
+            self.assertIn(text, top)
 
-    def test_model_cannot_fold_what_two_reviewers_found_or_what_must_be_fixed_now(self):
+    def test_model_cannot_fold_what_two_reviewers_found(self):
         two = self.results(finding(), roles=("correctness", "security"))
-        for kind in ("know", "test"):
+        for kind in ("other", "test"):
             self.assertIn("쉬운 제목", self.top(self.body(two, item(1, 2, kind=kind))[1]))
-        self.assertIn("쉬운 제목", self.top(self.body(self.results(finding()), item(1, advice="fix_now"))[1]))
         # 같은 곳을 찾은 것을 묶지 않고 따로 적어도 마찬가지다
-        self.assertEqual(self.body(two, item(1), item(2))[0], "머지 전에 결정할 것 2개")
+        self.assertEqual(self.top(self.body(two, item(1), item(2))[1]).count("쉬운 제목"), 2)
 
     def test_places_far_apart_are_not_treated_as_one_problem(self):
         results = self.results(finding(), roles=("correctness", "security"))
         results[-1].findings[0]["line"] = 300
-        self.assertEqual(self.body(results, item(1), item(2))[0], "머지해도 됩니다")
+        self.assertNotIn("쉬운 제목", self.top(self.body(results, item(1), item(2))[1]))
         # 멀리 떨어져 있어도 모델이 같은 원인으로 묶었으면 여러 검증자가 찾은 문제다
-        self.assertEqual(self.body(results, item(1, 2))[0], "머지 전에 결정할 것 1개")
+        top = self.top(self.body(results, item(1, 2))[1])
+        self.assertIn("#L3)", top)
+        self.assertIn("#L300)", top)
 
     def test_minor_from_another_reviewer_counts_as_found_twice(self):
         results = self.results(finding(), roles=("correctness", "security"))
         results[-1].findings[0]["severity"] = "minor"
-        self.assertEqual(self.body(results, item(1))[0], "머지 전에 결정할 것 1개")
+        self.assertIn("쉬운 제목", self.top(self.body(results, item(1))[1]))
 
     def test_numbers_given_to_the_model_match_the_findings(self):
         def ask(prompt, *_):
             listed = json.loads(prompt.split("지적(JSON):\n")[1].split("\n")[0])
-            return json.dumps({"items": [item(f["id"], title="쉽게: " + f["title"]) for f in listed], "code_checks": []})
+            return json.dumps({"items": [item(f["id"], title="쉽게: " + f["title"]) for f in listed], "changes": []})
         _, body = self.body(self.results(finding("major", title="덜 급함", line=200), finding("blocker", title="급함")), ask=ask)
         self.assertIn("쉽게: 급함", self.top(body))
         self.assertNotIn("쉽게: 덜 급함", self.top(body))
 
     def test_model_cannot_soften_a_blocker(self):
-        conclusion, body = self.body(self.results(finding("blocker")), item(1, kind="know", advice="accept"))
-        self.assertEqual(conclusion, "머지하지 마세요. 고칠 것 1개")
-        self.assertIn("🔴", body)
-        self.assertIn("머지 전에 고치기", self.top(body))
-        self.assertNotIn("그대로 두기", self.top(body))
+        self.assertIn("### blocker\n\n**1. 쉬운 제목**", self.top(self.body(self.results(finding("blocker")), item(1))[1]))
         # 정리할 때는 심각한 것부터 번호를 매기므로 2번이 major 다
         mixed = self.results(finding("major"), finding("blocker"))
-        self.assertEqual(self.body(mixed, item(2, 1, kind="know"))[0], "머지하지 마세요. 고칠 것 1개")
+        self.assertIn("blocker · 정확성", self.top(self.body(mixed, item(2, 1))[1]))
 
     def test_unusable_digest_shows_the_original_findings(self):
         results = self.results(finding(), finding("major", title="두 번째"))
@@ -246,46 +260,53 @@ class Report(Base):
         for name, items in broken.items():
             with self.subTest(name):
                 conclusion, body = self.body(results, *items)
-                self.assertEqual(conclusion, "확인할 지적 2건")
+                self.assertEqual(conclusion, "major 2")
                 self.assertIn("두 번째", self.top(body))
-                self.assertIn("**코드 볼 필요:** 판단하지 못함", body)
-        for name, reply in {"너무 긴 정리": json.dumps({"items": [item(1, 2, impact="가" * 40_000)], "code_checks": []}, ensure_ascii=False),
+                self.assertIn("정리하지 못해", body)
+        for name, reply in {"너무 긴 정리": json.dumps({"items": [item(1, 2, impact="가" * 40_000)], "changes": []}, ensure_ascii=False),
                             "JSON 아님": "좋습니다", "배열": "[]", "null": "null"}.items():
             with self.subTest(name):
-                self.assertEqual(self.body(results, ask=lambda *_: reply)[0], "확인할 지적 2건")
+                self.assertIn("두 번째", self.top(self.body(results, ask=lambda *_: reply)[1]))
 
-    def test_failed_digest_never_looks_safe(self):
+    def test_failed_digest_is_disclosed(self):
         for error in (review.ReviewError("Codex 실행 실패"), FileNotFoundError("폴더 없음")):
             def crash(*_, error=error):
                 raise error
-            conclusion, body = self.body(self.results(), ask=crash)
-            self.assertNotIn("🟢", body)
-            self.assertIn("판단하지 못", conclusion)
-            self.assertIn("🔴", self.body(self.results(finding("blocker")), ask=crash)[1])
+            self.assertIn("규칙 변경이 있는지도 확인하지 못했습니다", self.body(self.results(), ask=crash)[1])
+            self.assertIn("**AI 게이트:** 실패", self.body(self.results(finding("blocker")), ask=crash)[1])
 
-    def test_unfinished_review_is_not_green(self):
-        results = self.review(self.change(CHAT), lambda *_: "")
-        conclusion, body = self.body(results)
-        self.assertIn("⚠️", body)
-        self.assertIn("아직 머지하지 마세요", conclusion)
-        self.assertNotIn("**코드 볼 필요:** 없음", body)
+    def test_unfinished_review_is_disclosed(self):
+        conclusion, body = self.body(self.review(self.change(CHAT), lambda *_: ""))
+        self.assertEqual(conclusion, f"검증자 {len(self.settings['roles'])}명 미완료")
+        self.assertIn("**AI 게이트:** 미완료", body)
+        # blocker 가 있어도 끝내지 못한 검증자를 숨기지 않는다
+        results = self.results(finding("blocker"))
+        results[-1].error = "x"
+        conclusion, body = self.body(results, item(1))
+        self.assertEqual(conclusion, "검증자 1명 미완료 · blocker 1")
+        self.assertIn("끝내지 못한 검증자", body)
 
-    def test_code_check_points_to_the_line(self):
-        check = {"file": CHAT, "line": 12, "question": "7일이 맞나?", "why": "규칙"}
-        conclusion, body = self.body(self.results(), checks=[check])
-        self.assertEqual(conclusion, "머지 전에 코드에서 확인할 곳 1곳")
+    def test_change_points_to_the_line(self):
+        change = {"file": CHAT, "line": 12, "what": "환불 기간이 3일로 바뀌었습니다.", "why": "규칙"}
+        _, body = self.body(self.results(), changes=[change])
+        self.assertIn("환불 기간이 3일로", self.top(body))
         self.assertIn(f"/blob/{'a' * 40}/{CHAT}#L12", body)
-        self.assertIn("**코드 볼 필요:** 있음 (1곳)", body)
         for wrong in ({"file": "../x"}, {"line": 401}, {"line": 0}):
-            self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, **wrong}])[1])
+            self.assertIn("정리하지 못해", self.body(self.results(), changes=[{**change, **wrong}])[1])
         gone = self.change(CHAT, "deleted.java")
-        self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, "file": "deleted.java"}], change=gone)[1])
+        self.assertIn("정리하지 못해", self.body(self.results(), changes=[{**change, "file": "deleted.java"}], change=gone)[1])
 
-    def test_sql_that_changes_existing_data_needs_a_look(self):
+    def test_deleted_file_is_not_linked(self):
+        change = self.change(CHAT, diff="diff\ndeleted file mode 100644\n")
+        top = self.top(self.body(self.results(finding("blocker")), item(1), change=change)[1])
+        self.assertIn("ChatService.java:3", top)
+        self.assertNotIn("/blob/", top)
+
+    def test_sql_that_changes_existing_data_is_listed(self):
         def checks(*sql, header="new file mode 100644\n--- /dev/null"):
             change = self.change()
             change.diffs = {"db/migrations/a.sql": f"diff --git\n{header}\n+++ b/a.sql\n@@ -0,0 +1,9 @@\n" + "\n".join("+" + s for s in sql)}
-            return [c["line"] for c in report.forced_code_checks(change, [], 0)]
+            return [c["line"] for c in report.sql_changes(change)]
         for sql in (["ALTER COLUMN b SET DEFAULT 1;"], ["ALTER b SET DEFAULT 1;"], ["ALTER", "COLUMN b SET DEFAULT 1;"],
                     ["CONVERT TO CHARACTER SET utf8mb4;"], ["DROP COLUMN b;"]):
             self.assertEqual(checks("-- 설명", "ALTER TABLE a", *sql), [3], sql)
@@ -299,10 +320,17 @@ class Report(Base):
         self.assertEqual(checks("update a set b = 1;"), [1])
         self.assertEqual(checks("CREATE TABLE a (", "  b INT, -- DROP 하지 않는다", "  FOREIGN KEY (b) REFERENCES c (d) ON DELETE CASCADE ON UPDATE CASCADE);"), [])
 
-    def test_repeated_blocks_ask_for_a_person(self):
+    def test_repeated_blocks_are_stated(self):
         results = self.results(finding("blocker"))
-        self.assertIn("**코드 볼 필요:** 없음", self.body(results, item(1), blocks=2)[1])
-        self.assertIn("3번째 막혔습니다", self.body(results, item(1), blocks=3)[1])
+        self.assertNotIn("연속으로", self.body(results, item(1), blocks=1)[1])
+        self.assertIn("커밋 3개가 연속으로", self.body(results, item(1), blocks=3)[1])
+
+    def test_destructive_sql_reaches_the_comment(self):
+        change = self.change()
+        change.diffs = {"a.sql": "diff --git\nnew file mode 100644\n@@ -0,0 +1 @@\n+DELETE FROM b;"}
+        top = self.top(self.body(self.results(), change=change)[1])
+        self.assertIn("지우거나 바꾸는 SQL입니다", top)
+        self.assertIn("a.sql#L1", top)
 
     def test_blocks_are_counted_per_commit_until_it_passes(self):
         self.assertEqual([review.count_blocks(1, sha, "failure") for sha in "aabc"], [1, 1, 2, 3])
@@ -313,27 +341,27 @@ class Report(Base):
         review.count_blocks(1, "f", "success")
         self.assertEqual(review.count_blocks(1, "g", "failure"), 1)
 
-    def test_steps_after_merge(self):
+    def test_deploy_info(self):
         change = self.change("tools/ai-review/review.py", "db/migrations/a.sql")
         change.plan = plan(migrations=["db/migrations/a.sql"])
-        steps = " ".join(report.todos(change))
-        for text in ("db/migrations/a.sql", "배포를 승인", "item-service", "install.sh"):
-            self.assertIn(text, steps)
+        info = " ".join(report.deploy_info(change))
+        for text in ("db/migrations/a.sql", "필요 (결제·이용권)", "item-service", "install.sh"):
+            self.assertIn(text, info)
         change = self.change(CHAT)
         change.plan = plan("low")
-        self.assertEqual(report.todos(change), [])
+        self.assertIn("**배포 승인:** 필요 없음", " ".join(report.deploy_info(change)))
 
-    def test_unknown_plan_still_asks_to_reinstall(self):
-        steps = " ".join(report.todos(self.change(CHAT, "deploy/plan.py")))
-        self.assertIn("계산하지 못했습니다", steps)
-        self.assertIn("install.sh", steps)
+    def test_unknown_plan_is_disclosed(self):
+        info = " ".join(report.deploy_info(self.change(CHAT, "deploy/plan.py")))
+        self.assertIn("계산하지 못했습니다", info)
+        self.assertIn("install.sh", info)
 
-    def test_change_that_is_not_deployed_does_not_ask_for_approval(self):
+    def test_change_that_is_not_deployed(self):
         change = self.change("tools/ai-review/review.py", ".github/pull_request_template.md")
         change.plan = plan(services=())
         _, body = self.body(self.results(), change=change)
         self.assertIn("**배포:** 없음", body)
-        self.assertNotIn("배포를 승인", body)
+        self.assertNotIn("배포 승인", body)
         self.assertIn("install.sh", body)
 
     def test_ignored_paths_match_the_deploy_workflow(self):
@@ -351,66 +379,61 @@ class Report(Base):
         self.assertEqual(review.summarize(change, self.results(finding("minor")), self.settings, ask), (None, False))
         ask.assert_not_called()
         for severity in ("major", "blocker"):
-            ask = mock.Mock(return_value=json.dumps({"items": [item(1)], "code_checks": []}))
+            ask = mock.Mock(return_value=json.dumps({"items": [item(1)], "changes": []}))
             self.assertFalse(review.summarize(change, self.results(finding(severity)), self.settings, ask)[1])
             ask.assert_called_once()
 
-    def test_unreviewed_high_risk_change_is_not_green(self):
-        def show(risk, path="gradle/wrapper/gradle-wrapper.jar"):
-            change = self.change()
-            change.skipped, change.plan = [path], plan(risk)
-            return report.render(change, [], "success", None, False, 0, "a" * 40, REPO, 7)
-        conclusion, body = show("high")
-        self.assertIn("직접 확인하세요", conclusion)
-        self.assertNotIn("🟢", body)
-        self.assertIn("**코드 볼 필요:** 판단하지 못함", body)
-        self.assertIn("🟢", show("high", "docs/a.md")[1])
+    def test_change_without_reviewed_files_says_so(self):
+        change = self.change()
+        change.skipped, change.plan = ["gradle/wrapper/gradle-wrapper.jar"], plan()
+        result, body = report.render(change, [], "success", None, False, 0, "a" * 40, REPO)
+        self.assertEqual(result, "검증한 파일 없음")
+        self.assertIn("1개는 검증하지 않았습니다", body)
 
     def test_link_out_of_the_source_folder_is_not_read(self):
         with tempfile.TemporaryDirectory() as outside:
             (Path(outside) / "secret").write_text("x\n" * 9)
             (self.snapshot / "link.java").symlink_to(Path(outside) / "secret")
             change = self.change("link.java")
-            _, body = self.body(self.results(), checks=[{"file": "link.java", "line": 1, "question": "q", "why": "w"}], change=change)
-        self.assertIn("판단하지 못함", body)
+            _, body = self.body(self.results(), changes=[{"file": "link.java", "line": 1, "what": "q", "why": "w"}], change=change)
+        self.assertIn("정리하지 못해", body)
 
     def test_every_deployed_change_says_the_plan_is_an_estimate(self):
         change = self.change("docker-compose.prod.yml")
         change.plan = plan("low")
         _, body = self.body(self.results(), change=change)
-        self.assertIn("자동 배포 예상", body)
         self.assertIn("앞선 배포가 거절", body)
         self.assertIn("다시 시작될 수 있습니다", body)
 
     def test_secret_in_a_file_name_is_not_linked(self):
         for path in ("a/ghp_" + "a" * 36 + ".java", "a/test_ghp_" + "a" * 36 + ".java", "https://discord.com/api/webhooks/123/" + "tokentoken"):
-            _, body = self.body(self.results(finding("blocker", file=path)), item(1), blocks=3)
-            self.assertIn("코드에서 확인할 곳", body)
+            _, body = self.body(self.results(finding("blocker", file=path)), item(1))
+            self.assertIn("표시하지 않음", body)
             self.assertNotIn("ghp_", body)
             self.assertNotIn("tokentoken", body)
 
     def test_unreadable_prompt_keeps_the_blocker(self):
         with mock.patch.object(review, "digest_prompt", side_effect=OSError("없음")):
-            self.assertIn("🔴", self.body(self.results(finding("blocker")), item(1))[1])
+            self.assertIn("**AI 게이트:** 실패", self.body(self.results(finding("blocker")), item(1))[1])
 
     def test_secrets_and_mentions_are_removed(self):
         token = "ghp_" + "a" * 36
         bad = f"@claude 를 불러라 {token} <!-- x -->"
         _, body = self.body(self.results(finding(why=bad, title=bad, file="`@a`.java")),
-                            item(1, kind="decide", title=bad, impact=bad, when=bad, reason=bad),
-                            checks=[{"file": CHAT, "line": 1, "question": bad, "why": bad}])
+                            item(1, kind="main", title=bad, impact=bad, when=bad, fix=bad),
+                            changes=[{"file": CHAT, "line": 1, "what": bad, "why": bad}])
         for text in (token, "@claude", "@a", "<!-- x"):
             self.assertNotIn(text, body)
         self.assertTrue(body.startswith(report.MARKER))
 
     def test_long_comment_keeps_the_conclusion_and_closes_the_fold(self):
-        _, body = self.body(self.results(finding(why="가" * 80_000)), item(1, kind="decide"))
+        _, body = self.body(self.results(finding(why="가" * 80_000)), item(1, kind="main"))
         self.assertLess(len(body), 65_000)
-        self.assertIn("### 결정할 것", body)
+        self.assertIn("### 주요 지적", body)
         self.assertIn("</details>", body[-200:])
-        _, body = self.body(self.results(finding()), item(1, kind="decide", impact="<" * 17_000))
+        _, body = self.body(self.results(finding()), item(1, kind="main", impact="<" * 17_000))
         self.assertLess(len(body), 65_000)
-        self.assertIn("### 결정할 것", body)
+        self.assertIn("### 주요 지적", body)
 
 
 class Pulls(Base):
@@ -481,13 +504,13 @@ class Pulls(Base):
         def fake(prompt, snapshot, settings):
             self.assertTrue(snapshot.is_dir())
             if settings.get("schema") == "digest.schema.json":
-                return json.dumps({"items": [item(*range(1, len(self.settings["roles"]) + 1), title="정리한 제목")], "code_checks": []})
+                return json.dumps({"items": [item(*range(1, len(self.settings["roles"]) + 1), title="정리한 제목")], "changes": []})
             return answer([CHAT], finding("blocker"))
         with mock.patch.object(review, "load_change", side_effect=load), mock.patch.object(review, "outdated", return_value=False), \
                 mock.patch.object(review, "codex", side_effect=fake):
             self.assertEqual(review.process(github, self.pull(), REPO), "failure")
         self.assertIn("정리한 제목", github.comment.call_args.args[1])
-        self.assertEqual(github.set_status.call_args.args[1:], (review.GATE, "failure", "머지하지 마세요. 고칠 것 1개"))
+        self.assertEqual(github.set_status.call_args.args[1:], (review.GATE, "failure", f"blocker {len(self.settings['roles'])}"))
 
     def load(self, plan_result):
         """Git 과 배포 계획만 가짜로 두고 실제 load_change 를 거친다."""
@@ -502,10 +525,10 @@ class Pulls(Base):
     def test_deploy_plan_reaches_the_comment_and_auto_merge(self):
         change = self.load(plan(migrations=["db/migrations/a.sql"]))
         self.assertFalse(change.low_risk)
-        self.assertIn("db/migrations/a.sql", report.todos(change)[0])
+        self.assertIn("db/migrations/a.sql", " ".join(report.deploy_info(change)))
         self.assertTrue(self.load(plan("low")).low_risk)
         self.assertFalse(self.load(None).low_risk)
-        self.assertIn("계산하지 못했습니다", report.todos(self.load(None))[0])
+        self.assertIn("계산하지 못했습니다", report.deploy_info(self.load(None))[0])
 
     def test_stale_commit_does_not_overwrite_the_comment(self):
         github = mock.Mock()
