@@ -27,7 +27,8 @@ NEARBY_LINES = 3
 REVIEWER_PATHS = ("tools/ai-review", "deploy/plan.py", "docs/code-review-guidelines.md")
 # deploy.yml 의 paths-ignore 와 같다. 이것만 바뀐 머지는 배포하지 않는다.
 NOT_DEPLOYED = re.compile(r"^(docs|tools)/|\.md$|^\.gitignore$")
-# 이미 있는 데이터나 테이블을 바꾸는 SQL. 외래 키 옵션과 잠금 조회는 해당하지 않는다.
+# 이미 있는 데이터나 열을 지우거나 바꾸는 SQL. 열·인덱스 추가는 흔하고 되돌릴 수 있어 넣지 않는다. 잠금 같은
+# 운영 영향은 DB·운영 검증자가 본다. 외래 키 옵션과 잠금 조회도 해당하지 않는다.
 DESTRUCTIVE = re.compile(
     r"(?<!\bON )(?<!\bFOR )\b(DROP|DELETE|TRUNCATE|UPDATE|MODIFY|CHANGE|RENAME|REPLACE|ALTER\s+COLUMN)\b", re.I)
 
@@ -60,18 +61,18 @@ def serious(results):
 
 # ---------- 모델이 정리한 결과 ----------
 
-def found_by_others(source, findings):
+def found_by_others(source, results):
     """다른 검증자도 같은 곳을 지적했는가. 모델이 묶지 않고 따로 적어도 알아챈다."""
     finding, role = source
-    return any(other_role != role and other["file"] == finding["file"] and abs(other["line"] - finding["line"]) <= NEARBY_LINES
-               for other, other_role in findings)
+    return any(r.role["name"] != role and other["file"] == finding["file"] and abs(other["line"] - finding["line"]) <= NEARBY_LINES
+               for r in results for other in r.findings)
 
 
-def parse(text, findings, files):
+def parse(text, results, snapshot, files):
     """형식이 틀리거나 지적이 하나라도 빠지면 예외를 낸다. 심각한 지적은 접히지 않게 올린다."""
     if len(text) > MAX_DIGEST:
         raise ValueError("정리한 글이 너무 김")
-    data = json.loads(text)
+    findings, data = serious(results), json.loads(text)
     items, checks = data["items"], data["code_checks"]
     if not isinstance(items, list) or not isinstance(checks, list):
         raise ValueError("목록이 아님")
@@ -88,13 +89,16 @@ def parse(text, findings, files):
         item["roles"] = sorted({role for _, role in sources})
         if any(finding["severity"] == "blocker" for finding, _ in sources):
             item["kind"] = "fix"
-        elif any(found_by_others(source, findings) for source in sources) or len(item["roles"]) > 1 or item["advice"] == "fix_now":
+        elif any(found_by_others(source, results) for source in sources) or len(item["roles"]) > 1 or item["advice"] == "fix_now":
             item["kind"] = "decide"      # 여러 검증자가 따로 찾았거나 지금 고치라는 것을 접어 두지 않는다
     if len(checks) > MAX_CODE_CHECKS:
         raise ValueError("코드에서 볼 곳이 너무 많음")
     for check in checks:
-        if check["file"] not in files or type(check["line"]) is not int or check["line"] < 1:
-            raise ValueError("이 PR 에 없는 코드 위치")
+        file = snapshot / check["file"]
+        if check["file"] not in files or not file.is_file():
+            raise ValueError("이 PR 에 없는 파일")
+        if type(check["line"]) is not int or not 1 <= check["line"] <= len(file.read_text(encoding="utf-8", errors="replace").splitlines()):
+            raise ValueError("파일에 없는 줄")
     return Digest(items, checks)
 
 
@@ -118,7 +122,7 @@ def forced_code_checks(change, results, blocks):
         if not path.endswith(".sql") or "\ndeleted file mode" in diff:
             continue
         added = list(added_lines(diff))
-        if "\n--- a/" in diff:
+        if "\nnew file mode" not in diff:
             checks.append({"file": path, "line": added[0][0] if added else 1, "question": "이미 운영에 적용한 SQL을 고친 것인가?",
                            "why": "적용한 뒤에 고친 내용은 운영 DB에 저절로 반영되지 않습니다. 다시 실행하면 오류가 나거나 데이터가 바뀔 수 있습니다."})
         elif line := next((n for n, text in added if DESTRUCTIVE.search(text.split("--")[0])), None):
@@ -234,9 +238,10 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, num
     if checks:
         lines += ["", "### 코드에서 확인할 곳"]
         for check in checks:
-            place = code(check["file"].rsplit("/", 1)[-1] + ":" + str(check["line"]))
-            if not SECRET.search(check["file"]):  # 주소는 지우면 열리지 않으므로 링크를 걸지 않는다
-                place = f"[{place}](https://github.com/{repo}/blob/{sha}/{quote(check['file'])}#L{check['line']})"
+            place = "(파일 이름에 비밀값이 있어 표시하지 않음)"
+            if not SECRET.search(check["file"]):  # 이름을 자르기 전에 전체 경로로 검사한다
+                name = code(check["file"].rsplit("/", 1)[-1] + ":" + str(check["line"]))
+                place = f"[{name}](https://github.com/{repo}/blob/{sha}/{quote(check['file'])}#L{check['line']})"
             lines += [f"- {place} {line_of(check['question'])}",
                       f"  - 이유: {line_of(check['why'])}"]
     if steps := todos(change):
