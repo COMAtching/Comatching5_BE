@@ -1,7 +1,9 @@
 package com.comatching.user.domain.event;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -9,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -22,8 +25,13 @@ import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.utils.Utils;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -151,16 +159,23 @@ class UserEventPublisherIT extends OutboxMySqlSupport {
 				SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId'))
 				FROM member_outbox_events WHERE member_id=303
 				""", String.class)).containsExactly("member-signup:303", "member-signup:303");
-		// 브로커가 첫 레코드를 거절하게 만든 뒤 토픽 설정을 원래대로 돌린다.
 		var topic = new ConfigResource(ConfigResource.Type.TOPIC, "member-signup");
-		try (var admin = Admin.create(Map.of("bootstrap.servers", broker.getBrokersAsString()))) {
+		// 회원 키와 같은 파티션을 확인하되, 회원 이벤트와 구분할 별도 키를 쓴다.
+		byte[] key = Long.toString(id).getBytes(StandardCharsets.UTF_8);
+		int partition = Utils.toPositive(Utils.murmur2(key)) % broker.getPartitionsPerTopic();
+		var probe = new ProducerRecord<>(topic.name(), partition, "size-probe", profile.nickname());
+		Map<String, Object> config = Map.of("bootstrap.servers", broker.getBrokersAsString());
+		try (var admin = Admin.create(config);
+			var producer = new KafkaProducer<>(config, new StringSerializer(), new StringSerializer())) {
 			var limit = new AlterConfigOp(new ConfigEntry("max.message.bytes", "1024"), AlterConfigOp.OpType.SET);
 			var reset = new AlterConfigOp(new ConfigEntry("max.message.bytes", null), AlterConfigOp.OpType.DELETE);
 			admin.incrementalAlterConfigs(Map.of(topic, List.of(limit))).all().get(10, TimeUnit.SECONDS);
 			try {
+				awaitSizeLimit(producer, probe, true);
 				dispatch();
 			} finally {
 				admin.incrementalAlterConfigs(Map.of(topic, List.of(reset))).all().get(10, TimeUnit.SECONDS);
+				awaitSizeLimit(producer, probe, false);
 			}
 		}
 		String states = "SELECT status FROM member_outbox_events WHERE member_id=303 ORDER BY id";
@@ -191,6 +206,21 @@ class UserEventPublisherIT extends OutboxMySqlSupport {
 		}
 	}
 
+	// 설정 변경 응답이 와도 브로커가 이전 제한을 적용할 수 있다.
+	private void awaitSizeLimit(KafkaProducer<String, String> producer, ProducerRecord<String, String> probe,
+		boolean expectRejection) {
+		String expected = expectRejection ? "거절" : "수락";
+		await(probe.topic() + " 파티션 " + probe.partition() + "의 max.message.bytes 변경 후 4KB 메시지 " + expected)
+			.pollDelay(Duration.ZERO).atMost(Duration.ofSeconds(10)).until(() -> {
+				try {
+					producer.send(probe).get(10, TimeUnit.SECONDS);
+					return !expectRejection;
+				} catch (ExecutionException e) {
+					if (!(e.getCause() instanceof RecordTooLargeException)) throw e;
+					return expectRejection;
+				}
+			});
+	}
 
 	@Test
 	@DisplayName("같은 회원의 이벤트는 memberId 키로 같은 파티션에 발행 순서대로 쌓인다")
