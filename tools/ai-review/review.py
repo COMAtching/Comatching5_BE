@@ -311,15 +311,14 @@ def summarize(change, results, settings, ask=None):
         try:
             text = (ask or codex)(prompt, change.snapshot, {**settings, "schema": "digest.schema.json"})
             return report.parse(text, findings, change.diffs), False
-        except (ReviewError, ValueError, KeyError, TypeError, AttributeError) as error:
+        except Exception as error:  # 어떤 이유로 실패해도 이미 나온 판정을 바꾸거나 숨기지 않는다
             log(f"정리 실패: {error!r}")
     return None, True
 
 
 def outdated():
     """설치한 검증기가 main 의 기준과 다른가. 확인할 수 없으면 다르다고 본다."""
-    return subprocess.run(("git", "diff", "--quiet", "HEAD", "origin/main", "--", "tools/ai-review", "deploy/plan.py",
-                           "docs/code-review-guidelines.md"), cwd=ROOT, capture_output=True).returncode != 0
+    return subprocess.run(("git", "diff", "--quiet", "HEAD", "origin/main", "--", *report.REVIEWER_PATHS), cwd=ROOT, capture_output=True).returncode != 0
 
 
 def deploy_plan(base, sha):
@@ -446,9 +445,9 @@ def process(github, pull, repo, dry_run=False):
             settings = load_settings()
             change = load_change(pull, Path(directory).resolve())
             results = review(change, settings)
+            digest, digest_failed = summarize(change, results, settings)  # 소스를 읽으므로 임시 폴더가 있는 동안 한다
         state, description = verdict(results)
         auto_merge = can_auto_merge(change, results, settings)
-        digest, digest_failed = summarize(change, results, settings)
         conclusion, body = report.render(change, results, state, digest, digest_failed,
                                          count_blocks(number, sha, state, save=not dry_run), sha, repo, number, auto_merge)
         if outdated():
