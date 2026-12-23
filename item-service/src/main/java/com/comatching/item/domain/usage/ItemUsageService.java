@@ -1,6 +1,7 @@
 package com.comatching.item.domain.usage;
 
-import java.util.Arrays;
+import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -17,7 +18,7 @@ import lombok.RequiredArgsConstructor;
 
 /**
  * 여러 품목을 한 번에 차감하고, 요청 번호로 되돌린다.
- * 환불할 품목은 기록을 읽어야 알 수 있으므로 차감과 환불 모두 회원의 재고 락을 전부 잡는다.
+ * 차감은 요청한 품목의 재고 락만 잡는다. 환불할 품목은 기록을 읽어야 알 수 있으므로 전부 잡는다.
  */
 @Service
 @RequiredArgsConstructor
@@ -33,15 +34,16 @@ public class ItemUsageService {
 		if (consumptions.isEmpty()) {
 			throw new BusinessException(GeneralErrorCode.INVALID_INPUT_VALUE, "차감할 아이템이 없습니다.");
 		}
-		withInventoryLock(memberId, () -> transaction.use(memberId, requestId, consumptions));
+		withInventoryLock(memberId, consumptions.stream().map(ItemConsumption::itemType).toList(),
+			() -> transaction.use(memberId, requestId, consumptions));
 	}
 
 	public void refund(Long memberId, String requestId) {
-		withInventoryLock(memberId, () -> transaction.refund(memberId, requestId));
+		withInventoryLock(memberId, EnumSet.allOf(ItemType.class), () -> transaction.refund(memberId, requestId));
 	}
 
-	private void withInventoryLock(Long memberId, Runnable action) {
-		RLock inventory = redis.getMultiLock(Arrays.stream(ItemType.values())
+	private void withInventoryLock(Long memberId, Collection<ItemType> types, Runnable action) {
+		RLock inventory = redis.getMultiLock(types.stream().distinct()
 			.map(type -> "item:inventory:" + memberId + ":" + type)
 			.sorted().map(redis::getLock).toArray(RLock[]::new));
 		try {

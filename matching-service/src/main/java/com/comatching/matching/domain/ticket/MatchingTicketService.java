@@ -86,8 +86,7 @@ public class MatchingTicketService {
         try {
             itemClient.refundUsage(memberId, requestId);
         } catch (Exception e) {
-            // 1, 2, 4, 8, 16, 32, 60초. 이후에는 60초 간격으로 계속 시도한다.
-            long delaySeconds = Math.min(60L, 1L << Math.min(retryCount, 6));
+            long delaySeconds = retryDelaySeconds(retryCount);
             String error = e.getClass().getSimpleName() + ": " + e.getMessage();
             usages.scheduleRetry(requestId, LocalDateTime.now().plusSeconds(delaySeconds),
                     error.substring(0, Math.min(error.length(), 500)));
@@ -97,6 +96,11 @@ public class MatchingTicketService {
         }
         usages.markRefunded(requestId, LocalDateTime.now());
         return true;
+    }
+
+    // 1, 2, 4, 8, 16, 32, 60초. 이후에는 60초 간격으로 계속 시도한다.
+    static long retryDelaySeconds(int retryCount) {
+        return Math.min(60L, 1L << Math.min(retryCount, 6));
     }
 
     private boolean isNotEnoughItem(Exception e) {

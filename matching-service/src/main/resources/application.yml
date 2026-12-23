@@ -44,6 +44,11 @@ spring:
       type: single
       ack-mode: record
       concurrency: 1
+  task:
+    scheduling:
+      pool:
+        # 기본값 1이면 Kafka 응답을 기다리는 매칭 이벤트 발행이 이용권 환불과 지연 측정까지 멈춘다.
+        size: 3
   cloud:
     aws:
       credentials:

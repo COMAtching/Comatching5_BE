@@ -23,15 +23,20 @@ import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabas
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.domain.Limit;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.comatching.common.domain.enums.ContactFrequency;
 import com.comatching.common.domain.enums.Gender;
+import com.comatching.common.domain.enums.ItemType;
+import com.comatching.common.dto.event.matching.MatchingSuccessEvent;
+import com.comatching.common.dto.item.ItemConsumption;
 import com.comatching.common.dto.member.ProfileResponse;
 import com.comatching.common.exception.BusinessException;
 import com.comatching.common.exception.code.GeneralErrorCode;
@@ -114,6 +119,8 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     @DisplayName("차감을 요청하기 전에 진행 기록이 커밋되어 있다")
     void usageIsCommittedBeforeDeduction() {
         willAnswer(call -> {
+            // 트랜잭션 밖이므로 아래 조회는 커밋된 행만 읽는다.
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             assertThat(only().getStatus()).isEqualTo(IN_PROGRESS);
             assertThat(only().getRequestId()).isEqualTo(call.getArgument(1));
             return null;
@@ -121,7 +128,9 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
 
         matching.match(1L, REQUEST);
 
-        verify(itemClient).useItems(any(), any(), any());
+        // sameMajorOption 이 켜진 요청이라 매칭권과 옵션권을 한 번에 요청한다.
+        verify(itemClient).useItems(1L, only().getRequestId(), List.of(
+                new ItemConsumption(ItemType.MATCHING_TICKET, 1), new ItemConsumption(ItemType.OPTION_TICKET, 1)));
     }
 
     @Test
@@ -145,17 +154,20 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
                 .willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
         willThrow(new IllegalStateException("item-service down")).given(itemClient).refundUsage(any(), any());
 
+        LocalDateTime before = LocalDateTime.now();
         assertMatchFailsWith(MatchingErrorCode.NO_MATCHING_CANDIDATE);
 
         assertThat(only().getStatus()).isEqualTo(REFUND_PENDING);
         assertThat(only().getRetryCount()).isEqualTo(1);
         assertThat(only().getLastError()).contains("item-service down");
-        assertThat(only().getNextAttemptAt()).isBefore(LocalDateTime.now().plusSeconds(2));
+        assertThat(only().getNextAttemptAt()).isBetween(before.plusSeconds(1), LocalDateTime.now().plusSeconds(1));
 
         makeOverdue();
+        before = LocalDateTime.now();
         tickets.refundOverdue();
         assertThat(only().getStatus()).isEqualTo(REFUND_PENDING);
         assertThat(only().getRetryCount()).isEqualTo(2);
+        assertThat(only().getNextAttemptAt()).isBetween(before.plusSeconds(2), LocalDateTime.now().plusSeconds(2));
 
         willDoNothing().given(itemClient).refundUsage(any(), any());
         makeOverdue();
@@ -192,22 +204,59 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
 
     @Test
     @DisplayName("환불을 시작한 매칭은 뒤늦게 끝나도 결과를 저장하지 않는다")
-    void refundedMatchCannotComplete() {
+    void refundingMatchCannotComplete() {
         String requestId = tickets.start(1L);
+        willAnswer(call -> {
+            // 환불 요청이 나가 있는 동안 원래 매칭이 끝난 상황
+            assertThat(only().getStatus()).isEqualTo(REFUND_PENDING);
+            assertThatThrownBy(() -> recorder.record(requestId, 1L, 2L, REQUEST))
+                    .isInstanceOf(IllegalStateException.class);
+            return null;
+        }).given(itemClient).refundUsage(1L, requestId);
         makeOverdue();
         tickets.refundOverdue();
 
+        assertThat(only().getStatus()).isEqualTo(REFUNDED);
         assertThatThrownBy(() -> recorder.record(requestId, 1L, 2L, REQUEST))
                 .isInstanceOf(IllegalStateException.class);
-
         assertThat(histories.count()).isZero();
         assertThat(outbox.count()).isZero();
-        assertThat(only().getStatus()).isEqualTo(REFUNDED);
+    }
+
+    @Test
+    @DisplayName("스케줄러가 조회한 직후 완료된 매칭은 환불하지 않는다")
+    void completedMatchCannotBeClaimed() {
+        String requestId = tickets.start(1L);
+        makeOverdue();
+        LocalDateTime now = LocalDateTime.now();
+        assertThat(usages.findOverdue(now, Limit.of(10))).hasSize(1);
+
+        recorder.record(requestId, 1L, 2L, REQUEST);
+
+        assertThat(usages.claimOverdue(requestId, now, now.plusSeconds(30))).isZero();
+        assertThat(only().getStatus()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    @DisplayName("끝난 기록이 많아도 환불할 건을 찾는다")
+    void finishedUsagesDoNotHideOverdueOnes() {
+        for (int i = 0; i < 10; i++) {
+            tickets.start(100L + i);
+        }
+        jdbc.update("UPDATE matching_ticket_usage SET status = 'COMPLETED', next_attempt_at = ?",
+                LocalDateTime.now().minusDays(1));
+        String requestId = tickets.start(1L);
+        jdbc.update("UPDATE matching_ticket_usage SET next_attempt_at = ? WHERE request_id = ?",
+                LocalDateTime.now().minusSeconds(1), requestId);
+
+        tickets.refundOverdue();
+
+        verify(itemClient).refundUsage(1L, requestId);
     }
 
     @Test
     @DisplayName("상대가 겹쳐 첫 저장이 실패해도 다음 상대와 매칭되고 이용권은 한 번만 쓴다")
-    void retriesPairConflictInNewTransaction() {
+    void retriesPairConflictInNewTransaction() throws Exception {
         histories.save(MatchingHistory.builder().memberId(2L).partnerId(1L).build());
         given(processor.process(any(), any(), any())).willReturn(candidate(2L), candidate(3L));
 
@@ -215,7 +264,11 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
 
         assertThat(histories.findAll()).extracting(MatchingHistory::getPairKey)
                 .containsExactlyInAnyOrder("1:2", "1:3");
-        assertThat(outbox.count()).isEqualTo(1);
+        Long matchingId = histories.findAll().stream()
+                .filter(history -> history.getPairKey().equals("1:3")).findFirst().orElseThrow().getId();
+        assertThat(outbox.findAll()).singleElement().satisfies(event ->
+                assertThat(new ObjectMapper().readValue(event.getPayload(), MatchingSuccessEvent.class))
+                        .isEqualTo(new MatchingSuccessEvent(matchingId, 1L, 3L)));
         assertThat(only().getStatus()).isEqualTo(COMPLETED);
         verify(itemClient, times(1)).useItems(any(), any(), any());
         verify(itemClient, never()).refundUsage(any(), any());
@@ -270,9 +323,16 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
         var meters = new SimpleMeterRegistry();
         var scheduler = new MatchingTicketRefundScheduler(tickets, usages, meters);
         String requestId = tickets.start(1L);
-        jdbc.update("UPDATE matching_ticket_usage SET status = 'REFUND_PENDING', created_at = ?, next_attempt_at = ?",
-                LocalDateTime.now().minusMinutes(20), LocalDateTime.now().minusMinutes(1));
+        jdbc.update("UPDATE matching_ticket_usage SET created_at = ?", LocalDateTime.now().minusMinutes(20));
 
+        scheduler.measure(); // 기한 전인 매칭은 세지 않는다
+        assertThat(meters.get("matching.ticket.refund.wait.seconds").gauge().value()).isZero();
+
+        makeOverdue(); // 스케줄러가 아직 가져가지 못한 건
+        scheduler.measure();
+        assertThat(meters.get("matching.ticket.refund.wait.seconds").gauge().value()).isBetween(1200.0, 1260.0);
+
+        jdbc.update("UPDATE matching_ticket_usage SET status = 'REFUND_PENDING'");
         scheduler.measure();
         assertThat(meters.get("matching.ticket.refund.wait.seconds").gauge().value()).isBetween(1200.0, 1260.0);
 

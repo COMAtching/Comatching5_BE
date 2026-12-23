@@ -61,7 +61,7 @@ class ItemUsageTransaction {
 	}
 
 	private ItemUsage find(Long memberId, String requestId) {
-		ItemUsage usage = usages.findById(requestId).orElse(null);
+		ItemUsage usage = usages.findForUpdate(requestId).orElse(null);
 		if (usage != null && !usage.getMemberId().equals(memberId)) {
 			throw new BusinessException(GeneralErrorCode.INVALID_INPUT_VALUE, "다른 회원의 차감 요청 번호입니다.");
 		}

@@ -31,7 +31,8 @@ public class MatchingTicketRefundScheduler {
     // 가장 오래 기다린 환불의 대기 시간. alerts.yml 의 MatchingTicketRefundDelayed 가 읽는다.
     @Scheduled(fixedDelay = 15_000)
     public void measure() {
-        LocalDateTime since = usages.findOldestRefundPendingSince();
-        oldestWaitSeconds.set(since == null ? 0 : Duration.between(since, LocalDateTime.now()).toSeconds());
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime since = usages.findOldestUnrefundedSince(now);
+        oldestWaitSeconds.set(since == null ? 0 : Duration.between(since, now).toSeconds());
     }
 }
