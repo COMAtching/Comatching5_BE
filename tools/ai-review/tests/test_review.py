@@ -208,8 +208,21 @@ class Report(Base):
         _, body = self.body(self.results(finding()), item(1))
         self.assertIn("**AI 게이트:** 통과", body)
         self.assertNotIn("쉬운 제목", self.top(body))
-        self.assertIn("쉬운 제목", body)
         self.assertIn("major · 제목", body)
+        for kind, title in (("other", "그 밖의 지적 1개"), ("test", "테스트 지적 1개")):
+            folded = self.body(self.results(finding()), item(1, kind=kind))[1].split(title)[1].split("</details>")[0]
+            for text in ("쉬운 제목", "영향", "상황", "해결 방법: 고치는 법", f"{CHAT}#L3"):
+                self.assertIn(text, folded)
+            self.assertNotIn("다음 PR", folded)
+
+    def test_schema_and_parser_accept_the_same_answer(self):
+        schema = json.loads((review.HERE / "digest.schema.json").read_text(encoding="utf-8"))["properties"]
+        fields = schema["items"]["items"]
+        self.assertEqual(set(fields["required"]), set(item(1)))
+        self.assertEqual(set(fields["properties"]), set(item(1)))
+        self.assertEqual(set(schema["changes"]["items"]["required"]), {"file", "line", "what", "why"})
+        for kind in fields["properties"]["kind"]["enum"]:
+            self.assertNotIn("정리하지 못해", self.body(self.results(finding()), item(1, kind=kind))[1])
 
     def test_main_finding_shows_everything_needed_to_judge(self):
         top = self.top(self.body(self.results(finding()), item(1, kind="main"))[1])
@@ -279,12 +292,14 @@ class Report(Base):
         conclusion, body = self.body(self.review(self.change(CHAT), lambda *_: ""))
         self.assertEqual(conclusion, f"검증자 {len(self.settings['roles'])}명 미완료")
         self.assertIn("**AI 게이트:** 미완료", body)
+        self.assertIn("두 번까지 시도", body)
         # blocker 가 있어도 끝내지 못한 검증자를 숨기지 않는다
         results = self.results(finding("blocker"))
         results[-1].error = "x"
         conclusion, body = self.body(results, item(1))
         self.assertEqual(conclusion, "검증자 1명 미완료 · blocker 1")
         self.assertIn("끝내지 못한 검증자", body)
+        self.assertNotIn("두 번까지 시도", body)      # 막힌 커밋은 다시 검증하지 않는다
 
     def test_change_points_to_the_line(self):
         change = {"file": CHAT, "line": 12, "what": "환불 기간이 3일로 바뀌었습니다.", "why": "규칙"}
@@ -322,14 +337,14 @@ class Report(Base):
 
     def test_repeated_blocks_are_stated(self):
         results = self.results(finding("blocker"))
-        self.assertNotIn("연속으로", self.body(results, item(1), blocks=1)[1])
-        self.assertIn("커밋 3개가 연속으로", self.body(results, item(1), blocks=3)[1])
+        self.assertNotIn("마지막 통과 이후", self.body(results, item(1), blocks=1)[1])
+        self.assertIn("마지막 통과 이후 커밋 2개", self.body(results, item(1), blocks=2)[1])
 
     def test_destructive_sql_reaches_the_comment(self):
         change = self.change()
         change.diffs = {"a.sql": "diff --git\nnew file mode 100644\n@@ -0,0 +1 @@\n+DELETE FROM b;"}
         top = self.top(self.body(self.results(), change=change)[1])
-        self.assertIn("지우거나 바꾸는 SQL입니다", top)
+        self.assertIn("SQL 명령(DELETE)", top)
         self.assertIn("a.sql#L1", top)
 
     def test_blocks_are_counted_per_commit_until_it_passes(self):
@@ -407,7 +422,7 @@ class Report(Base):
 
     def test_secret_in_a_file_name_is_not_linked(self):
         for path in ("a/ghp_" + "a" * 36 + ".java", "a/test_ghp_" + "a" * 36 + ".java", "https://discord.com/api/webhooks/123/" + "tokentoken"):
-            _, body = self.body(self.results(finding("blocker", file=path)), item(1))
+            _, body = self.body(self.results(finding("blocker", file=path)), item(1), change=self.change(path))
             self.assertIn("표시하지 않음", body)
             self.assertNotIn("ghp_", body)
             self.assertNotIn("tokentoken", body)
