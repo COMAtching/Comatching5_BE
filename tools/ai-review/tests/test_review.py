@@ -159,6 +159,11 @@ def item(*ids, kind="know", advice="accept", **extra):
 class Report(Base):
     """책임자가 이 댓글만 보고 결정한다. 심각한 것을 숨기거나 안전해 보이게 하면 안 된다."""
 
+    def setUp(self):
+        super().setUp()
+        (self.snapshot / CHAT).parent.mkdir(parents=True)
+        (self.snapshot / CHAT).write_text("x\n" * 400)
+
     def results(self, *found, roles=("correctness",)):
         return self.review(self.change(CHAT), lambda prompt, *_: answer([CHAT], *(
             found if any((review.HERE / f"prompts/{role}.md").read_text() in prompt for role in roles) else ())))
@@ -206,6 +211,21 @@ class Report(Base):
         results = self.results(finding(), roles=("correctness", "security"))
         results[-1].findings[0]["line"] = 300
         self.assertEqual(self.body(results, item(1), item(2))[0], "머지해도 됩니다")
+        # 멀리 떨어져 있어도 모델이 같은 원인으로 묶었으면 여러 검증자가 찾은 문제다
+        self.assertEqual(self.body(results, item(1, 2))[0], "머지 전에 결정할 것 1개")
+
+    def test_minor_from_another_reviewer_counts_as_found_twice(self):
+        results = self.results(finding(), roles=("correctness", "security"))
+        results[-1].findings[0]["severity"] = "minor"
+        self.assertEqual(self.body(results, item(1))[0], "머지 전에 결정할 것 1개")
+
+    def test_numbers_given_to_the_model_match_the_findings(self):
+        def ask(prompt, *_):
+            listed = json.loads(prompt.split("지적(JSON):\n")[1].split("\n")[0])
+            return json.dumps({"items": [item(f["id"], title="쉽게: " + f["title"]) for f in listed], "code_checks": []})
+        _, body = self.body(self.results(finding("major", title="덜 급함", line=200), finding("blocker", title="급함")), ask=ask)
+        self.assertIn("쉽게: 급함", self.top(body))
+        self.assertNotIn("쉽게: 덜 급함", self.top(body))
 
     def test_model_cannot_soften_a_blocker(self):
         conclusion, body = self.body(self.results(finding("blocker")), item(1, kind="know", advice="accept"))
@@ -220,7 +240,7 @@ class Report(Base):
     def test_unusable_digest_shows_the_original_findings(self):
         results = self.results(finding(), finding("major", title="두 번째"))
         broken = {
-            "빠진 지적": [item(1)], "두 번 쓴 지적": [item(1, 2), item(2)], "없는 번호": [item(1, 2, 3)],
+            "빠진 지적": [item(1)], "두 번 쓴 지적": [item(1, 2), item(2)], "개수는 맞지만 하나가 빠짐": [item(1), item(1)], "없는 번호": [item(1, 2, 3)],
             "빈 제목": [item(1, 2, title=" ")], "모르는 분류": [item(1, 2, kind="ignore")], "번호가 문자열": [item("1", 2)],
         }
         for name, items in broken.items():
@@ -256,7 +276,10 @@ class Report(Base):
         self.assertEqual(conclusion, "머지 전에 코드에서 확인할 곳 1곳")
         self.assertIn(f"/blob/{'a' * 40}/{CHAT}#L12", body)
         self.assertIn("**코드 볼 필요:** 있음 (1곳)", body)
-        self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, "file": "../x"}])[1])
+        for wrong in ({"file": "../x"}, {"line": 401}, {"line": 0}):
+            self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, **wrong}])[1])
+        gone = self.change(CHAT, "deleted.java")
+        self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, "file": "deleted.java"}], change=gone)[1])
 
     def test_sql_that_changes_existing_data_needs_a_look(self):
         def checks(*sql, header="new file mode 100644\n--- /dev/null"):
@@ -265,7 +288,7 @@ class Report(Base):
             return [c["line"] for c in report.forced_code_checks(change, [], 0)]
         self.assertEqual(checks("ALTER TABLE a", "  ALTER COLUMN b SET DEFAULT 1;"), [2])
         # 조건만 고쳐도 이미 적용한 SQL 이 달라진 것이다
-        self.assertEqual(checks("WHERE id > 0;", header="--- a/a.sql"), [1])
+        self.assertEqual(checks("WHERE id > 0;", header='--- "a/\\355\\225\\234.sql"'), [1])
         self.assertEqual(checks("DELETE FROM b;", header="deleted file mode 100644\n--- a/a.sql"), [])
         self.assertEqual(checks("CREATE TABLE a (id INT);", "DELETE FROM b;"), [2])
         self.assertEqual(checks("ALTER TABLE a MODIFY b INT;"), [1])
@@ -282,6 +305,7 @@ class Report(Base):
         self.assertEqual(review.count_blocks(2, "a", "failure"), 1)
         review.count_blocks(1, "d", "error")
         self.assertEqual(review.count_blocks(1, "e", "failure", save=False), 4)
+        self.assertEqual(review.count_blocks(1, "h", "failure"), 4)      # 미리보기는 세지 않는다
         review.count_blocks(1, "f", "success")
         self.assertEqual(review.count_blocks(1, "g", "failure"), 1)
 
@@ -328,10 +352,15 @@ class Report(Base):
             ask.assert_called_once()
 
     def test_secret_in_a_file_name_is_not_linked(self):
-        path = "a/ghp_" + "a" * 36 + ".java"
-        _, body = self.body(self.results(), checks=[{"file": path, "line": 1, "question": "q", "why": "w"}], change=self.change(path))
-        self.assertIn("코드에서 확인할 곳", body)
-        self.assertNotIn("ghp_", body)
+        for path in ("a/ghp_" + "a" * 36 + ".java", "https://discord.com/api/webhooks/123/" + "tokentoken"):
+            _, body = self.body(self.results(finding("blocker", file=path)), item(1), blocks=3)
+            self.assertIn("코드에서 확인할 곳", body)
+            self.assertNotIn("ghp_", body)
+            self.assertNotIn("tokentoken", body)
+
+    def test_unreadable_prompt_keeps_the_blocker(self):
+        with mock.patch.object(review, "digest_prompt", side_effect=OSError("없음")):
+            self.assertIn("🔴", self.body(self.results(finding("blocker")), item(1))[1])
 
     def test_secrets_and_mentions_are_removed(self):
         token = "ghp_" + "a" * 36
@@ -421,10 +450,28 @@ class Pulls(Base):
                 return json.dumps({"items": [item(*range(1, len(self.settings["roles"]) + 1), title="정리한 제목")], "code_checks": []})
             return answer([CHAT], finding("blocker"))
         with mock.patch.object(review, "load_change", side_effect=load), mock.patch.object(review, "outdated", return_value=False), \
-                mock.patch.object(review.review, "__defaults__", (fake, 1)), mock.patch.object(review, "codex", side_effect=fake):
+                mock.patch.object(review, "codex", side_effect=fake):
             self.assertEqual(review.process(github, self.pull(), REPO), "failure")
         self.assertIn("정리한 제목", github.comment.call_args.args[1])
         self.assertEqual(github.set_status.call_args.args[1:], (review.GATE, "failure", "머지하지 마세요. 고칠 것 1개"))
+
+    def load(self, plan_result):
+        """Git 과 배포 계획만 가짜로 두고 실제 load_change 를 거친다."""
+        def run(*command, **_):
+            if command[:2] == ("git", "archive"):
+                Path(command[3]).touch()
+            return "1\t0\tdb/migrations/a.sql\0" if "--numstat" in command else "base" if "merge-base" in command else "+x"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(review, "run", side_effect=run), \
+                mock.patch.object(review, "deploy_plan", return_value=plan_result), mock.patch.object(review, "outdated", return_value=False):
+            return review.load_change(self.pull(), Path(directory))
+
+    def test_deploy_plan_reaches_the_comment_and_auto_merge(self):
+        change = self.load(plan(migrations=["db/migrations/a.sql"]))
+        self.assertFalse(change.low_risk)
+        self.assertIn("db/migrations/a.sql", report.todos(change)[0])
+        self.assertTrue(self.load(plan("low")).low_risk)
+        self.assertFalse(self.load(None).low_risk)
+        self.assertIn("계산하지 못했습니다", report.todos(self.load(None))[0])
 
     def test_stale_commit_does_not_overwrite_the_comment(self):
         github = mock.Mock()
