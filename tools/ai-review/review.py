@@ -453,9 +453,9 @@ def process(github, pull, repo, dry_run=False):
         auto_merge = can_auto_merge(change, results, settings)
         latest = dry_run or github.pull(number)["head"]["sha"] == sha
         conclusion, body = report.render(change, results, state, digest, digest_failed,
-                                         count_blocks(number, sha, state, save=latest and not dry_run), sha, repo, number, auto_merge)
+                                         count_blocks(number, sha, state, save=latest and not dry_run), sha, repo, auto_merge)
         if outdated():
-            body += "\n\n설치한 검증기가 `main` 의 기준과 다릅니다. `install.sh` 를 다시 실행하세요. 그 전에는 자동 머지하지 않습니다."
+            body += "\n\n설치한 검증기가 `main` 의 기준과 다릅니다. `install.sh` 를 다시 실행하기 전에는 자동 머지하지 않습니다."
         if dry_run:
             print(body)
             return state
