@@ -6,55 +6,60 @@ import static org.mockito.BDDMockito.*;
 import java.time.LocalDate;
 import java.util.List;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.dao.DataIntegrityViolationException;
 
 import com.comatching.common.domain.enums.ContactFrequency;
 import com.comatching.common.domain.enums.Gender;
 import com.comatching.common.domain.enums.HobbyCategory;
 import com.comatching.common.domain.enums.ItemType;
-import com.comatching.common.dto.event.matching.MatchingSuccessEvent;
 import com.comatching.common.dto.item.ItemConsumption;
 import com.comatching.common.dto.member.ProfileResponse;
 import com.comatching.common.dto.member.ProfileTagDto;
 import com.comatching.common.exception.BusinessException;
+import com.comatching.common.exception.code.ErrorCode;
+import com.comatching.common.exception.code.GeneralErrorCode;
 import com.comatching.matching.domain.component.MatchingItemPolicy;
 import com.comatching.matching.domain.component.MatchingProcessor;
 import com.comatching.matching.domain.dto.MatchingRequest;
 import com.comatching.matching.domain.dto.MatchingResponse;
 import com.comatching.matching.domain.entity.MatchingCandidate;
-import com.comatching.matching.domain.entity.MatchingHistory;
-import com.comatching.matching.domain.repository.history.MatchingHistoryRepository;
+import com.comatching.matching.domain.ticket.MatchingTicketService;
 import com.comatching.matching.global.exception.MatchingErrorCode;
-import com.comatching.matching.infra.client.ItemClient;
 import com.comatching.matching.infra.client.MemberClient;
-import com.comatching.matching.domain.outbox.MatchingOutboxService;
 
 @ExtendWith(MockitoExtension.class)
 class MatchingServiceImplTest {
+	private static final String TICKET = "ticket-request";
+
 	@Mock com.comatching.common.operations.FeatureGate features;
 
 	@InjectMocks
 	private MatchingServiceImpl matchingService;
 
 	@Mock
-	private MatchingHistoryRepository historyRepository;
-
-	@Mock
 	private MemberClient memberClient;
 
 	@Mock
-	private ItemClient itemClient;
+	private MatchingTicketService tickets;
 
 	@Mock
-	private MatchingOutboxService matchingOutboxService;
+	private MatchingResultRecorder resultRecorder;
+
+	@Mock
+	private RedissonClient redis;
+
+	@Mock
+	private RLock lock;
 
 	@Mock
 	private MatchingItemPolicy matchingItemPolicy;
@@ -62,13 +67,20 @@ class MatchingServiceImplTest {
 	@Mock
 	private MatchingProcessor matchingProcessor;
 
+	@BeforeEach
+	void acquireLock() throws InterruptedException {
+		lenient().when(redis.getLock("MATCHING_REQUEST:1")).thenReturn(lock);
+		lenient().when(lock.tryLock(anyLong(), any())).thenReturn(true);
+		lenient().when(tickets.start(1L)).thenReturn(TICKET);
+	}
+
 	@org.junit.jupiter.params.ParameterizedTest
 	@org.junit.jupiter.params.provider.ValueSource(strings = {"ENF", "EE", "EI", "NS", "PJ", "A", " E"})
 	void invalidPreferenceIsRejectedBeforeAnyProfileOrTicketAccess(String traits) {
 		var request = new MatchingRequest(null, traits, null, null, false, null);
 		assertThatThrownBy(() -> matchingService.match(1L, request)).isInstanceOfSatisfying(BusinessException.class,
 			e -> assertThat(e.getErrorCode()).isEqualTo(MatchingErrorCode.INVALID_MBTI_PREFERENCE));
-		verifyNoInteractions(memberClient, itemClient, matchingProcessor, historyRepository);
+		verifyNoInteractions(memberClient, tickets, matchingProcessor, resultRecorder);
 	}
 
 	@org.junit.jupiter.params.ParameterizedTest
@@ -84,7 +96,7 @@ class MatchingServiceImplTest {
 			.given(features).requireOpen(com.comatching.common.operations.Feature.MATCHING);
 		assertThatThrownBy(() -> matchingService.match(1L, new MatchingRequest(null, null, null, null, false, null)))
 			.isInstanceOf(BusinessException.class);
-		verifyNoInteractions(memberClient, itemClient, matchingProcessor, historyRepository);
+		verifyNoInteractions(memberClient, tickets, matchingProcessor, resultRecorder);
 	}
 
 	private ProfileResponse createProfile(Long memberId, Gender gender) {
@@ -124,394 +136,164 @@ class MatchingServiceImplTest {
 	@Nested
 	@DisplayName("match 메서드")
 	class Match {
+		private final MatchingRequest request = new MatchingRequest(null, "IS", null, null, false, null);
+		private final ProfileResponse myProfile = createProfile(1L, Gender.MALE);
+		private final List<ItemConsumption> consumptions = List.of(
+			new ItemConsumption(ItemType.MATCHING_TICKET, 1),
+			new ItemConsumption(ItemType.OPTION_TICKET, 1)
+		);
+
+		@BeforeEach
+		void setUp() {
+			lenient().when(memberClient.getProfile(1L)).thenReturn(myProfile);
+			lenient().when(memberClient.getProfile(2L)).thenReturn(createProfileWithTags(2L, Gender.FEMALE));
+			lenient().when(memberClient.getProfile(3L)).thenReturn(createProfile(3L, Gender.FEMALE));
+			lenient().when(matchingItemPolicy.determine(any())).thenReturn(consumptions);
+		}
 
 		@Test
-		@DisplayName("매칭에 성공하면 MatchingResponse를 반환한다")
+		@DisplayName("차감 기록, 차감, 매칭, 결과 저장 순서로 처리하고 환불하지 않는다")
 		void shouldReturnMatchingResponseOnSuccess() {
-			// given
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, "IS", null, null, false, null);
+			given(matchingProcessor.process(1L, myProfile, request)).willReturn(createCandidate(2L));
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse partnerProfile = createProfileWithTags(partnerId, Gender.FEMALE);
-			MatchingCandidate partner = createCandidate(partnerId);
+			MatchingResponse response = matchingService.match(1L, request);
 
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
-			MatchingHistory savedHistory = MatchingHistory.builder()
-				.memberId(memberId)
-				.partnerId(partnerId)
-				.build();
-
-			given(memberClient.getProfile(anyLong())).willAnswer(invocation -> {
-				Long id = invocation.getArgument(0);
-				if (id.equals(memberId)) {
-					return myProfile;
-				}
-				return partnerProfile;
-			});
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(partner);
-			given(historyRepository.save(any(MatchingHistory.class))).willReturn(savedHistory);
-
-			// when
-			MatchingResponse response = matchingService.match(memberId, request);
-
-			// then
-			assertThat(response).isNotNull();
-			assertThat(response.memberId()).isEqualTo(partnerId);
+			assertThat(response.memberId()).isEqualTo(2L);
 			assertThat(response.tags()).extracting(ProfileTagDto::tag)
 				.containsExactly("계란형 얼굴", "밝은 분위기");
-			verify(itemClient).useItem(memberId, ItemType.MATCHING_TICKET, 1);
-			verify(matchingOutboxService).enqueue(any());
+			var order = inOrder(tickets, matchingProcessor, resultRecorder, lock);
+			order.verify(tickets).start(1L);
+			order.verify(tickets).deduct(1L, TICKET, consumptions);
+			order.verify(matchingProcessor).process(1L, myProfile, request);
+			order.verify(resultRecorder).record(TICKET, 1L, 2L, request);
+			order.verify(lock).unlock();
+			verify(tickets, never()).refund(any(), any());
 		}
 
 		@Test
-		@DisplayName("아이템 사용 실패시 BusinessException을 던지고 이미 소비된 아이템을 환불한다")
-		void shouldRefundAndThrowExceptionWhenItemUseFails() {
-			// given
-			Long memberId = 1L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("차감에 실패하면 차감 여부와 관계없이 환불하고 매칭하지 않는다")
+		void shouldRefundWhenDeductFails() {
+			willThrow(new BusinessException(MatchingErrorCode.NOT_ENOUGH_ITEM))
+				.given(tickets).deduct(1L, TICKET, consumptions);
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			List<ItemConsumption> consumptions = List.of(
-				new ItemConsumption(ItemType.MATCHING_TICKET, 1),
-				new ItemConsumption(ItemType.OPTION_TICKET, 1)
-			);
+			assertMatchFailsWith(MatchingErrorCode.NOT_ENOUGH_ITEM);
 
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			willDoNothing().given(itemClient).useItem(memberId, ItemType.MATCHING_TICKET, 1);
-			willThrow(new RuntimeException("아이템 부족"))
-				.given(itemClient).useItem(memberId, ItemType.OPTION_TICKET, 1);
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class);
-
-			verify(itemClient).addItem(eq(memberId), any());
+			verify(tickets).refund(1L, TICKET);
+			verifyNoInteractions(matchingProcessor, resultRecorder);
 		}
 
 		@Test
-		@DisplayName("매칭 처리 실패시 아이템을 환불한다")
-		void shouldRefundItemsWhenMatchingFails() {
-			// given
-			Long memberId = 1L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
-
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
-
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request))
+		@DisplayName("맞는 후보가 없으면 환불한다")
+		void shouldRefundWhenNoCandidate() {
+			given(matchingProcessor.process(1L, myProfile, request))
 				.willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
 
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class);
+			assertMatchFailsWith(MatchingErrorCode.NO_MATCHING_CANDIDATE);
 
-			verify(itemClient).addItem(eq(memberId), any());
+			verify(tickets).refund(1L, TICKET);
+			verify(lock).unlock();
 		}
 
 		@Test
-		@DisplayName("상대 프로필 조회 실패시 아이템을 환불하고 히스토리를 저장하지 않는다")
-		void shouldRefundItemsAndSkipHistoryWhenPartnerProfileLookupFails() {
-			// given
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("상대 프로필 조회에 실패하면 환불하고 결과를 저장하지 않는다")
+		void shouldRefundWhenPartnerProfileLookupFails() {
+			given(matchingProcessor.process(1L, myProfile, request)).willReturn(createCandidate(2L));
+			given(memberClient.getProfile(2L)).willThrow(new IllegalStateException("user-service down"));
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			MatchingCandidate partner = createCandidate(partnerId);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
+			assertThatThrownBy(() -> matchingService.match(1L, request)).hasMessage("user-service down");
 
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(memberClient.getProfile(partnerId))
-				.willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(partner);
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class);
-
-			verify(itemClient).addItem(eq(memberId), any());
-			verify(historyRepository, never()).save(any());
-			verify(matchingOutboxService, never()).enqueue(any());
+			verify(tickets).refund(1L, TICKET);
+			verifyNoInteractions(resultRecorder);
 		}
 
 		@Test
-		@DisplayName("탈퇴 회원의 매칭 가능한 후보가 남아도 결과를 저장하지 않고 아이템을 환불한다")
+		@DisplayName("탈퇴 회원의 매칭 가능한 후보가 남아도 결과를 저장하지 않고 환불한다")
 		void shouldRejectWithdrawnPartnerWithStaleCandidate() {
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			MatchingCandidate staleCandidate = createCandidate(partnerId);
 			// 탈퇴 시 실제 프로필은 비활성화되지만 후보 삭제 이벤트는 아직 반영되지 않은 상태.
-			ProfileResponse withdrawnProfile = ProfileResponse.builder()
-				.memberId(partnerId)
-				.isMatchable(false)
-				.build();
+			given(matchingProcessor.process(1L, myProfile, request)).willReturn(createCandidate(2L));
+			given(memberClient.getProfile(2L))
+				.willReturn(ProfileResponse.builder().memberId(2L).isMatchable(false).build());
 
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(memberClient.getProfile(partnerId)).willReturn(withdrawnProfile);
-			given(matchingItemPolicy.determine(request))
-				.willReturn(List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1)));
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(staleCandidate);
+			assertMatchFailsWith(MatchingErrorCode.NO_MATCHING_CANDIDATE);
 
-			assertThat(staleCandidate.isMatchable()).isTrue();
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class)
-				.satisfies(e -> assertThat(((BusinessException)e).getErrorCode())
-					.isEqualTo(MatchingErrorCode.NO_MATCHING_CANDIDATE));
-
-			verify(itemClient).useItem(memberId, ItemType.MATCHING_TICKET, 1);
-			verify(itemClient).addItem(eq(memberId), any());
-			verify(historyRepository, never()).save(any());
-			verify(matchingOutboxService, never()).enqueue(any());
+			verify(tickets).refund(1L, TICKET);
+			verifyNoInteractions(resultRecorder);
 		}
 
 		@Test
-		@DisplayName("히스토리 저장 실패시 아이템을 환불한다")
-		void shouldRefundItemsWhenHistorySaveFails() {
-			// given
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("결과 저장에 실패하면 환불한다")
+		void shouldRefundWhenRecordFails() {
+			given(matchingProcessor.process(1L, myProfile, request)).willReturn(createCandidate(2L));
+			willThrow(new IllegalStateException("commit failed"))
+				.given(resultRecorder).record(TICKET, 1L, 2L, request);
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse partnerProfile = createProfile(partnerId, Gender.FEMALE);
-			MatchingCandidate partner = createCandidate(partnerId);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
+			assertThatThrownBy(() -> matchingService.match(1L, request)).hasMessage("commit failed");
 
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(memberClient.getProfile(partnerId)).willReturn(partnerProfile);
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(partner);
-			given(historyRepository.save(any(MatchingHistory.class))).willThrow(new RuntimeException("history save failed"));
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(RuntimeException.class);
-
-			verify(itemClient).addItem(eq(memberId), any());
-			verify(matchingOutboxService, never()).enqueue(any());
+			verify(tickets).refund(1L, TICKET);
 		}
 
 		@Test
-		@DisplayName("Outbox 저장 실패시 아이템을 환불한다")
-		void shouldRefundItemsWhenOutboxEnqueueFails() {
-			// given
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("상대가 겹치면 추가로 차감하지 않고 한 번 더 매칭한다")
+		void shouldRetryOnceWithoutAdditionalDeductionWhenPairKeyConflicts() {
+			given(matchingProcessor.process(1L, myProfile, request))
+				.willReturn(createCandidate(2L), createCandidate(3L));
+			willThrow(pairKeyConflict()).given(resultRecorder).record(TICKET, 1L, 2L, request);
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse partnerProfile = createProfile(partnerId, Gender.FEMALE);
-			MatchingCandidate partner = createCandidate(partnerId);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
-			MatchingHistory savedHistory = MatchingHistory.builder()
-				.memberId(memberId)
-				.partnerId(partnerId)
-				.build();
+			assertThat(matchingService.match(1L, request).memberId()).isEqualTo(3L);
 
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(memberClient.getProfile(partnerId)).willReturn(partnerProfile);
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(partner);
-			given(historyRepository.save(any(MatchingHistory.class))).willReturn(savedHistory);
-			willThrow(new RuntimeException("outbox enqueue failed"))
-				.given(matchingOutboxService).enqueue(any());
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(RuntimeException.class);
-
-			verify(itemClient).addItem(eq(memberId), any());
+			verify(tickets).deduct(1L, TICKET, consumptions);
+			verify(resultRecorder).record(TICKET, 1L, 3L, request);
+			verify(tickets, never()).refund(any(), any());
 		}
 
 		@Test
-		@DisplayName("매칭 성공시 히스토리와 Outbox 이벤트를 저장한다")
-		void shouldSaveHistoryAndEnqueueEventOnSuccess() {
-			// given
-			Long memberId = 1L;
-			Long partnerId = 2L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("다시 매칭한 상대도 겹치면 환불한다")
+		void shouldRefundWhenPairKeyConflictRetryAlsoFails() {
+			given(matchingProcessor.process(1L, myProfile, request))
+				.willReturn(createCandidate(2L), createCandidate(3L));
+			willThrow(pairKeyConflict()).given(resultRecorder).record(any(), any(), any(), any());
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse partnerProfile = createProfile(partnerId, Gender.FEMALE);
-			MatchingCandidate partner = createCandidate(partnerId);
-			MatchingHistory savedHistory = MatchingHistory.builder()
-				.memberId(memberId)
-				.partnerId(partnerId)
-				.build();
+			assertMatchFailsWith(MatchingErrorCode.NO_MATCHING_CANDIDATE);
 
-			given(memberClient.getProfile(anyLong())).willAnswer(invocation -> {
-				Long id = invocation.getArgument(0);
-				if (id.equals(memberId)) {
-					return myProfile;
-				}
-				return partnerProfile;
-			});
-			given(matchingItemPolicy.determine(request)).willReturn(List.of());
-			given(matchingProcessor.process(memberId, myProfile, request)).willReturn(partner);
-			given(historyRepository.save(any(MatchingHistory.class))).willReturn(savedHistory);
-
-			// when
-			matchingService.match(memberId, request);
-
-			// then
-			ArgumentCaptor<MatchingHistory> historyCaptor = ArgumentCaptor.forClass(MatchingHistory.class);
-			verify(historyRepository).save(historyCaptor.capture());
-			assertThat(historyCaptor.getValue().getPairKey()).isEqualTo("1:2");
-			verify(matchingOutboxService).enqueue(any());
+			verify(resultRecorder, times(2)).record(any(), any(), any(), any());
+			verify(tickets, times(1)).refund(1L, TICKET);
 		}
 
 		@Test
-		@DisplayName("pairKey 중복 충돌이 발생하면 아이템을 추가 소비하지 않고 1회 재시도한다")
-		void shouldRetryOnceWithoutAdditionalItemConsumptionWhenPairKeyConflicts() {
-			// given
-			Long memberId = 1L;
-			Long conflictedPartnerId = 2L;
-			Long retryPartnerId = 3L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("잘못된 나이 제한이면 차감을 시작하지 않는다")
+		void shouldThrowBeforeDeductWhenAgeLimitIsInvalid() {
+			var invalid = new MatchingRequest(null, null, null, null, false, null, 29, 20);
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse conflictedPartnerProfile = createProfile(conflictedPartnerId, Gender.FEMALE);
-			ProfileResponse retryPartnerProfile = createProfile(retryPartnerId, Gender.FEMALE);
-			MatchingCandidate conflictedPartner = createCandidate(conflictedPartnerId);
-			MatchingCandidate retryPartner = createCandidate(retryPartnerId);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
-			MatchingHistory savedHistory = MatchingHistory.builder()
-				.memberId(memberId)
-				.partnerId(retryPartnerId)
-				.build();
+			assertThatThrownBy(() -> matchingService.match(1L, invalid)).isInstanceOf(BusinessException.class);
 
-			given(memberClient.getProfile(anyLong())).willAnswer(invocation -> {
-				Long id = invocation.getArgument(0);
-				if (id.equals(memberId)) {
-					return myProfile;
-				}
-				if (id.equals(conflictedPartnerId)) {
-					return conflictedPartnerProfile;
-				}
-				return retryPartnerProfile;
-			});
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request))
-				.willReturn(conflictedPartner, retryPartner);
-			given(historyRepository.save(any(MatchingHistory.class)))
-				.willThrow(pairKeyConflict())
-				.willReturn(savedHistory);
-
-			// when
-			MatchingResponse response = matchingService.match(memberId, request);
-
-			// then
-			assertThat(response.memberId()).isEqualTo(retryPartnerId);
-			verify(itemClient).useItem(memberId, ItemType.MATCHING_TICKET, 1);
-			verify(itemClient, never()).addItem(anyLong(), any());
-			verify(matchingProcessor, times(2)).process(memberId, myProfile, request);
-			verify(historyRepository, times(2)).save(any(MatchingHistory.class));
-			ArgumentCaptor<MatchingSuccessEvent> eventCaptor = ArgumentCaptor.forClass(MatchingSuccessEvent.class);
-			verify(matchingOutboxService).enqueue(eventCaptor.capture());
-			assertThat(eventCaptor.getValue().targetUserId()).isEqualTo(retryPartnerId);
+			verifyNoInteractions(tickets);
+			verify(lock).unlock();
 		}
 
 		@Test
-		@DisplayName("pairKey 중복 충돌 재시도까지 실패하면 아이템을 환불한다")
-		void shouldRefundAndThrowNoCandidateWhenPairKeyConflictRetryAlsoFails() {
-			// given
-			Long memberId = 1L;
-			Long firstPartnerId = 2L;
-			Long secondPartnerId = 3L;
-			MatchingRequest request = new MatchingRequest(null, null, null, null, false, null);
+		@DisplayName("같은 회원의 매칭이 처리 중이면 차감하지 않고 거절한다")
+		void shouldRejectWhenLockIsBusy() throws InterruptedException {
+			given(lock.tryLock(anyLong(), any())).willReturn(false);
 
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			ProfileResponse firstPartnerProfile = createProfile(firstPartnerId, Gender.FEMALE);
-			ProfileResponse secondPartnerProfile = createProfile(secondPartnerId, Gender.FEMALE);
-			MatchingCandidate firstPartner = createCandidate(firstPartnerId);
-			MatchingCandidate secondPartner = createCandidate(secondPartnerId);
-			List<ItemConsumption> consumptions = List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1));
+			assertMatchFailsWith(GeneralErrorCode.TOO_MANY_REQUEST);
 
-			given(memberClient.getProfile(anyLong())).willAnswer(invocation -> {
-				Long id = invocation.getArgument(0);
-				if (id.equals(memberId)) {
-					return myProfile;
-				}
-				if (id.equals(firstPartnerId)) {
-					return firstPartnerProfile;
-				}
-				return secondPartnerProfile;
-			});
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request))
-				.willReturn(firstPartner, secondPartner);
-			given(historyRepository.save(any(MatchingHistory.class)))
-				.willThrow(pairKeyConflict())
-				.willThrow(pairKeyConflict());
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class)
-				.satisfies(e -> assertThat(((BusinessException)e).getErrorCode())
-					.isEqualTo(MatchingErrorCode.NO_MATCHING_CANDIDATE));
-
-			verify(itemClient).useItem(memberId, ItemType.MATCHING_TICKET, 1);
-			verify(itemClient).addItem(eq(memberId), any());
-			verify(matchingProcessor, times(2)).process(memberId, myProfile, request);
-			verify(matchingOutboxService, never()).enqueue(any());
+			verifyNoInteractions(memberClient, tickets);
+			verify(lock, never()).unlock();
 		}
 
 		@Test
-		@DisplayName("잘못된 나이 제한 옵션이면 아이템 차감 전에 예외를 던진다")
-		void shouldThrowBeforeConsumeWhenAgeLimitIsInvalid() {
-			// given
-			Long memberId = 1L;
-			MatchingRequest request = new MatchingRequest(
-				null, null, null, null, false, null,
-				29, 20
-			);
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
+		@DisplayName("락 해제가 실패해도 저장된 매칭 결과를 돌려준다")
+		void shouldReturnResultEvenIfUnlockFails() {
+			given(matchingProcessor.process(1L, myProfile, request)).willReturn(createCandidate(2L));
+			willThrow(new IllegalMonitorStateException("expired")).given(lock).unlock();
 
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class);
-
-			verify(itemClient, never()).useItem(anyLong(), any(), anyInt());
+			assertThat(matchingService.match(1L, request).memberId()).isEqualTo(2L);
 		}
 
-		@Test
-		@DisplayName("나이 제한 조건에 맞는 후보가 없으면 아이템 환불 후 NO_MATCHING_CANDIDATE를 던진다")
-		void shouldRefundAndThrowWhenNoCandidateByAgeLimit() {
-			// given
-			Long memberId = 1L;
-			MatchingRequest request = new MatchingRequest(
-				null, null, null, null, false, null,
-				22, 24
-			);
-
-			ProfileResponse myProfile = createProfile(memberId, Gender.MALE);
-			List<ItemConsumption> consumptions = List.of(
-				new ItemConsumption(ItemType.MATCHING_TICKET, 1),
-				new ItemConsumption(ItemType.OPTION_TICKET, 1)
-			);
-
-			given(memberClient.getProfile(memberId)).willReturn(myProfile);
-			given(matchingItemPolicy.determine(request)).willReturn(consumptions);
-			given(matchingProcessor.process(memberId, myProfile, request))
-				.willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
-
-			// when & then
-			assertThatThrownBy(() -> matchingService.match(memberId, request))
-				.isInstanceOf(BusinessException.class)
-				.satisfies(e -> assertThat(((BusinessException)e).getErrorCode())
-					.isEqualTo(MatchingErrorCode.NO_MATCHING_CANDIDATE));
-
-			verify(itemClient, times(2)).addItem(eq(memberId), any());
+		private void assertMatchFailsWith(ErrorCode errorCode) {
+			assertThatThrownBy(() -> matchingService.match(1L, request))
+				.isInstanceOfSatisfying(BusinessException.class,
+					e -> assertThat(e.getErrorCode()).isEqualTo(errorCode));
 		}
 	}
 

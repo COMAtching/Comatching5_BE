@@ -1,27 +1,30 @@
 package com.comatching.matching.infra.client;
 
+import java.util.List;
+
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
-import org.springframework.web.bind.annotation.RequestParam;
 
-import com.comatching.common.domain.enums.ItemType;
-import com.comatching.common.dto.item.AddItemRequest;
+import com.comatching.common.dto.item.ItemConsumption;
 
 @FeignClient(name = "item-service", url = "${item-service.url}")
 public interface ItemClient {
 
-	@PostMapping("/api/internal/items/use")
-	void useItem(
+	/** 전부 차감하거나 하나도 차감하지 않는다. 같은 requestId 로 다시 보내도 한 번만 차감한다. */
+	@PostMapping("/api/internal/items/usages/{requestId}")
+	void useItems(
 		@RequestHeader("X-Member-Id") Long memberId,
-		@RequestParam("itemType") ItemType itemType,
-		@RequestParam("count") int count
+		@PathVariable("requestId") String requestId,
+		@RequestBody List<ItemConsumption> items
 	);
 
-	@PostMapping("/api/internal/items/add")
-	void addItem(
+	/** 차감한 만큼 한 번만 되돌린다. 차감 기록이 없으면 그 번호의 차감을 막아 둔다. */
+	@PostMapping("/api/internal/items/usages/{requestId}/refund")
+	void refundUsage(
 		@RequestHeader("X-Member-Id") Long memberId,
-		@RequestBody AddItemRequest request
+		@PathVariable("requestId") String requestId
 	);
 }

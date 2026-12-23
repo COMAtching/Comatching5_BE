@@ -1,6 +1,7 @@
 package com.comatching.matching.infra.controller;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.then;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -16,6 +17,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -29,12 +32,11 @@ import com.comatching.matching.domain.component.MatchingItemPolicy;
 import com.comatching.matching.domain.component.MatchingProcessor;
 import com.comatching.matching.domain.dto.MatchingRequest;
 import com.comatching.matching.domain.entity.MatchingCandidate;
-import com.comatching.matching.domain.repository.history.MatchingHistoryRepository;
 import com.comatching.matching.domain.service.MatchingHistoryService;
+import com.comatching.matching.domain.service.MatchingResultRecorder;
 import com.comatching.matching.domain.service.MatchingServiceImpl;
-import com.comatching.matching.infra.client.ItemClient;
+import com.comatching.matching.domain.ticket.MatchingTicketService;
 import com.comatching.matching.infra.client.MemberClient;
-import com.comatching.matching.domain.outbox.MatchingOutboxService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @ExtendWith(MockitoExtension.class)
@@ -44,10 +46,11 @@ class MatchingControllerTest {
 
 	private MockMvc mockMvc;
 
-	@Mock private MatchingHistoryRepository historyRepository;
 	@Mock private MemberClient memberClient;
-	@Mock private ItemClient itemClient;
-	@Mock private MatchingOutboxService matchingOutboxService;
+	@Mock private MatchingTicketService tickets;
+	@Mock private MatchingResultRecorder resultRecorder;
+	@Mock private RedissonClient redis;
+	@Mock private RLock lock;
 	@Mock private MatchingItemPolicy matchingItemPolicy;
 	@Mock private MatchingProcessor matchingProcessor;
 	@Mock private MatchingHistoryService matchingHistoryService;
@@ -56,12 +59,12 @@ class MatchingControllerTest {
 	void setUp() {
 		MatchingServiceImpl matchingService = new MatchingServiceImpl(
 			features,
-			historyRepository,
 			memberClient,
-			itemClient,
-			matchingOutboxService,
+			tickets,
 			matchingItemPolicy,
-			matchingProcessor
+			matchingProcessor,
+			resultRecorder,
+			redis
 		);
 		mockMvc = MockMvcBuilders.standaloneSetup(new MatchingController(matchingService, matchingHistoryService))
 			.setCustomArgumentResolvers(new MemberInfoArgumentResolver())
@@ -97,6 +100,9 @@ class MatchingControllerTest {
 			.isMatchable(false)
 			.build();
 
+		given(redis.getLock("MATCHING_REQUEST:1")).willReturn(lock);
+		given(lock.tryLock(anyLong(), any())).willReturn(true);
+		given(tickets.start(memberId)).willReturn("ticket-request");
 		given(memberClient.getProfile(memberId)).willReturn(myProfile);
 		given(matchingItemPolicy.determine(request)).willReturn(List.of());
 		given(matchingProcessor.process(memberId, myProfile, request)).willReturn(staleCandidate);
@@ -109,7 +115,7 @@ class MatchingControllerTest {
 			.andExpect(status().isInternalServerError())
 			.andExpect(jsonPath("$.code").value("MATCH-001"));
 
-		then(historyRepository).shouldHaveNoInteractions();
-		then(matchingOutboxService).shouldHaveNoInteractions();
+		then(resultRecorder).shouldHaveNoInteractions();
+		then(tickets).should().refund(memberId, "ticket-request");
 	}
 }

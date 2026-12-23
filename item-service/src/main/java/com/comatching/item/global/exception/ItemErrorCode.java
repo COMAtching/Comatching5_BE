@@ -17,7 +17,8 @@ public enum ItemErrorCode implements ErrorCode {
 	DUPLICATE_ADMIN_INVENTORY_ADJUSTMENT("ITEM-006", HttpStatus.CONFLICT, "동일한 관리자 아이템 조정 요청이 처리 중입니다."),
 	ALREADY_PARTICIPATED_ROULETTE("ITEM-007", HttpStatus.BAD_REQUEST, "이미 룰렛에 참여하셨습니다"),
 	NOT_ENOUGH_PAYMENT_FOR_SPECIAL_ROULETTE("ITEM-008", HttpStatus.BAD_REQUEST,
-		"스페셜 룰렛 참여를 위한 오늘의 누적 결제 금액이 부족합니다.");
+		"스페셜 룰렛 참여를 위한 오늘의 누적 결제 금액이 부족합니다."),
+	USAGE_ALREADY_CANCELED("ITEM-009", HttpStatus.CONFLICT, "이미 취소된 아이템 차감 요청입니다.");
 
 	private final String code;
 	private final HttpStatus httpStatus;

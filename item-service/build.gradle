@@ -29,6 +29,7 @@ tasks.named('processTestResources') {
 	from(rootProject.file('database/init/04-create-order-grant-outbox.sql'))
 	from(rootProject.file('db/migrations/20261124_01_bank_deposit_observation.sql'))
 	from(rootProject.file('db/migrations/20261125_01_bank_approval.sql'))
+	from(rootProject.file('db/migrations/20261223_01_item_usage.sql'))
 }
 
 tasks.named('integrationTest') {
