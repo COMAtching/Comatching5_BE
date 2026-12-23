@@ -3,11 +3,6 @@ package com.comatching.matching.domain.service;
 import com.comatching.common.operations.Feature;
 import com.comatching.common.operations.FeatureGate;
 
-import com.comatching.common.annotation.DistributedLock;
-import com.comatching.common.domain.enums.ItemRoute;
-import com.comatching.common.dto.event.matching.MatchingSuccessEvent;
-import com.comatching.common.dto.item.AddItemRequest;
-import com.comatching.common.dto.item.ItemConsumption;
 import com.comatching.common.dto.member.ProfileResponse;
 import com.comatching.common.exception.BusinessException;
 import com.comatching.common.exception.code.GeneralErrorCode;
@@ -16,20 +11,17 @@ import com.comatching.matching.domain.component.MatchingProcessor;
 import com.comatching.matching.domain.dto.MatchingRequest;
 import com.comatching.matching.domain.dto.MatchingResponse;
 import com.comatching.matching.domain.entity.MatchingCandidate;
-import com.comatching.matching.domain.entity.MatchingCondition;
-import com.comatching.matching.domain.entity.MatchingHistory;
-import com.comatching.matching.domain.outbox.MatchingOutboxService;
-import com.comatching.matching.domain.repository.history.MatchingHistoryRepository;
+import com.comatching.matching.domain.ticket.MatchingTicketService;
 import com.comatching.matching.global.exception.MatchingErrorCode;
-import com.comatching.matching.infra.client.ItemClient;
 import com.comatching.matching.infra.client.MemberClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
@@ -39,34 +31,64 @@ public class MatchingServiceImpl implements MatchingService {
 
     private static final int MAX_ALLOWED_AGE = 27;
     private static final int MAX_MATCHING_ATTEMPTS = 2;
+    private static final long LOCK_WAIT_SECONDS = 5;
     private static final String PAIR_KEY_CONSTRAINT = "uk_history_pair_key";
 
-    private final MatchingHistoryRepository historyRepository;
     private final MemberClient memberClient;
-    private final ItemClient itemClient;
-    private final MatchingOutboxService matchingOutboxService;
+    private final MatchingTicketService tickets;
     private final MatchingItemPolicy matchingItemPolicy;
     private final MatchingProcessor matchingProcessor;
+    private final MatchingResultRecorder resultRecorder;
+    private final RedissonClient redis;
 
     @Override
-    @DistributedLock(key = "MATCHING_REQUEST", identifier = "#memberId", leaseTime = 15L)
     public MatchingResponse match(Long memberId, MatchingRequest request) {
         features.requireOpen(Feature.MATCHING);
         request.validateMbtiPreference();
+
+        // @DistributedLock 은 트랜잭션까지 열어 외부 호출 내내 DB 커넥션을 잡고, 커밋 실패를
+        // 환불할 수 없게 만든다. 그래서 락만 직접 잡는다. 임대 시간을 주지 않으면 처리 중에 자동 연장된다.
+        RLock lock = redis.getLock("MATCHING_REQUEST:" + memberId);
+        try {
+            if (!lock.tryLock(LOCK_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                throw new BusinessException(GeneralErrorCode.TOO_MANY_REQUEST);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(GeneralErrorCode.INTERNAL_SERVICE_UNAVAILABLE);
+        }
+        try {
+            return matchWithTicket(memberId, request);
+        } finally {
+            unlock(lock);
+        }
+    }
+
+    private MatchingResponse matchWithTicket(Long memberId, MatchingRequest request) {
         ProfileResponse myProfile = memberClient.getProfile(memberId);
         validateAgeLimitRequest(request);
 
-        List<ItemConsumption> consumedConsumptions = consumeItems(memberId, request);
-
+        String ticketRequestId = tickets.start(memberId);
         try {
-            return matchWithPairConflictRetry(memberId, myProfile, request);
+            tickets.deduct(memberId, ticketRequestId, matchingItemPolicy.determine(request));
+            return matchWithPairConflictRetry(memberId, myProfile, request, ticketRequestId);
         } catch (Exception e) {
-            refundItems(memberId, consumedConsumptions);
+            tickets.refund(memberId, ticketRequestId);
             throw e;
         }
     }
 
-    private MatchingResponse matchWithPairConflictRetry(Long memberId, ProfileResponse myProfile, MatchingRequest request) {
+    private void unlock(RLock lock) {
+        try {
+            lock.unlock();
+        } catch (RuntimeException e) {
+            // 결과는 이미 정해졌다. 락은 임대 시간이 지나면 풀린다.
+            log.error("매칭 락 해제 실패. key={}", lock.getName(), e);
+        }
+    }
+
+    private MatchingResponse matchWithPairConflictRetry(
+            Long memberId, ProfileResponse myProfile, MatchingRequest request, String ticketRequestId) {
         for (int attempt = 1; attempt <= MAX_MATCHING_ATTEMPTS; attempt++) {
             MatchingCandidate matchedCandidate = matchingProcessor.process(memberId, myProfile, request);
             ProfileResponse partnerProfile = memberClient.getProfile(matchedCandidate.getMemberId());
@@ -76,7 +98,7 @@ public class MatchingServiceImpl implements MatchingService {
             }
 
             try {
-                saveHistoryAndEnqueueEvent(memberId, matchedCandidate, request);
+                resultRecorder.record(ticketRequestId, memberId, matchedCandidate.getMemberId(), request);
                 return MatchingResponse.of(matchedCandidate, partnerProfile);
             } catch (DataIntegrityViolationException e) {
                 if (!isPairKeyConflict(e)) {
@@ -95,69 +117,6 @@ public class MatchingServiceImpl implements MatchingService {
         }
 
         throw new BusinessException(GeneralErrorCode.INTERNAL_SERVER_ERROR);
-    }
-
-    private List<ItemConsumption> consumeItems(Long memberId, MatchingRequest request) {
-        List<ItemConsumption> consumptions = matchingItemPolicy.determine(request);
-        List<ItemConsumption> consumedConsumptions = new ArrayList<>();
-
-        try {
-            for (ItemConsumption consumption : consumptions) {
-                itemClient.useItem(memberId, consumption.itemType(), consumption.quantity());
-                consumedConsumptions.add(consumption);
-            }
-        } catch (Exception e) {
-            refundItems(memberId, consumedConsumptions);
-            throw new BusinessException(MatchingErrorCode.NOT_ENOUGH_ITEM);
-        }
-
-        return consumedConsumptions;
-    }
-
-    private void refundItems(Long memberId, List<ItemConsumption> consumptions) {
-        try {
-            for (ItemConsumption consumption : consumptions) {
-                AddItemRequest refundReq = new AddItemRequest(
-                        consumption.itemType(),
-                        consumption.quantity(),
-                        ItemRoute.REFUND,
-                        30
-                );
-                itemClient.addItem(memberId, refundReq);
-            }
-        } catch (Exception e) {
-            log.error("매칭 실패 후 아이템 환불 실패! memberId={}", memberId, e);
-            throw new BusinessException(GeneralErrorCode.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    private void saveHistoryAndEnqueueEvent(Long memberId, MatchingCandidate matchedCandidate, MatchingRequest request) {
-        MatchingCondition condition = MatchingCondition.builder()
-                .ageOption(request.ageOption())
-                .minAgeOffset(request.minAgeOffset())
-                .maxAgeOffset(request.maxAgeOffset())
-                .contactFrequency(request.contactFrequency())
-                .hobbyOption(request.hobbyOption())
-                .mbtiOption(request.mbtiOption())
-                .sameMajorOption(request.sameMajorOption())
-                .importantOption(request.importantOption())
-                .build();
-
-        MatchingHistory history = MatchingHistory.builder()
-                .memberId(memberId)
-                .partnerId(matchedCandidate.getMemberId())
-                .condition(condition)
-                .build();
-
-        MatchingHistory savedHistory = historyRepository.save(history);
-
-        MatchingSuccessEvent event = MatchingSuccessEvent.builder()
-                .matchingId(savedHistory.getId())
-                .initiatorUserId(memberId)
-                .targetUserId(matchedCandidate.getMemberId())
-                .build();
-
-        matchingOutboxService.enqueue(event);
     }
 
     private boolean isPairKeyConflict(DataIntegrityViolationException e) {

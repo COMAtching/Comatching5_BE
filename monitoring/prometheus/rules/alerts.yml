@@ -54,6 +54,13 @@ groups:
         labels: { severity: warning }
         annotations: { summary: "입금 Kafka 발행 대기 3분 초과" }
 
+      - alert: MatchingTicketRefundDelayed
+        expr: matching_ticket_refund_wait_seconds > 600
+        labels: { severity: warning }
+        annotations:
+          summary: "매칭 이용권 환불이 10분 넘게 끝나지 않음"
+          description: "자동으로 계속 재시도한다. item-service 상태와 matching_ticket_usage 의 last_error 를 본다."
+
       - alert: DiskSpaceLow
         expr: >
           1 - node_filesystem_avail_bytes{mountpoint="/"}

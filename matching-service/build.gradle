@@ -40,6 +40,10 @@ dependencies {
 	testImplementation 'org.springframework.kafka:spring-kafka-test'
 }
 
+tasks.named('processTestResources') {
+	from(rootProject.file('db/migrations/20261223_02_matching_ticket_usage.sql'))
+}
+
 dependencyManagement {
 	imports {
 		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"

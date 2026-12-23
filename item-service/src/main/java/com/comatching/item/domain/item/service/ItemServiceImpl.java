@@ -35,6 +35,12 @@ public class ItemServiceImpl implements ItemService {
 	@Override
 	@DistributedLock(key = "item:inventory", identifier = "#memberId + ':' + #itemType", leaseTime = 10L)
 	public void useItem(Long memberId, ItemType itemType, int count) {
+		useUnderInventoryLock(memberId, itemType, count);
+	}
+
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY)
+	public void useUnderInventoryLock(Long memberId, ItemType itemType, int count) {
 		if (count <= 0) {
 			throw new BusinessException(GeneralErrorCode.INVALID_INPUT_VALUE, "차감 수량은 1 이상이어야 합니다.");
 		}
