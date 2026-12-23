@@ -137,6 +137,25 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     }
 
     @Test
+    @DisplayName("같은 회원의 매칭도 요청마다 따로 차감하고, 실패한 요청만 환불한다")
+    void eachMatchOfSameMemberIsIndependent() {
+        given(processor.process(any(), any(), any())).willReturn(candidate(2L))
+                .willThrow(new BusinessException(MatchingErrorCode.NO_MATCHING_CANDIDATE));
+
+        matching.match(1L, REQUEST);
+        assertMatchFailsWith(MatchingErrorCode.NO_MATCHING_CANDIDATE);
+
+        var deducted = ArgumentCaptor.forClass(String.class);
+        verify(itemClient, times(2)).useItems(eq(1L), deducted.capture(), any());
+        String completed = deducted.getAllValues().get(0);
+        String refunded = deducted.getAllValues().get(1);
+        assertThat(usages.findById(completed).orElseThrow().getStatus()).isEqualTo(COMPLETED);
+        assertThat(usages.findById(refunded).orElseThrow().getStatus()).isEqualTo(REFUNDED);
+        verify(itemClient).refundUsage(any(), any());
+        verify(itemClient).refundUsage(1L, refunded);
+    }
+
+    @Test
     @DisplayName("맞는 상대가 없으면 차감한 번호로 바로 환불한다")
     void refundsImmediately() {
         given(processor.process(any(), any(), any()))
@@ -216,6 +235,9 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
         willAnswer(call -> {
             // 환불 요청이 나가 있는 동안 원래 매칭이 끝난 상황
             assertThat(only().getStatus()).isEqualTo(REFUND_PENDING);
+            // 여기서 서버가 종료돼도 30초 뒤에는 다시 환불을 시도한다
+            assertThat(only().getNextAttemptAt())
+                    .isBetween(LocalDateTime.now().plusSeconds(20), LocalDateTime.now().plusSeconds(30));
             assertThatThrownBy(() -> recorder.record(requestId, 1L, 2L, REQUEST))
                     .isInstanceOf(IllegalStateException.class);
             return null;
@@ -255,7 +277,7 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     void refundsWhenOutboxFails() {
         willThrow(new IllegalStateException("outbox down")).given(AopTestUtils.<MatchingOutboxService>getTargetObject(outboxService)).enqueue(any());
 
-        assertThatThrownBy(() -> matching.match(1L, REQUEST)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> matching.match(1L, REQUEST)).hasMessage("outbox down");
 
         assertThat(histories.count()).isZero();
         assertThat(outbox.count()).isZero();
@@ -289,7 +311,7 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
         assertThat(matching.match(1L, REQUEST).memberId()).isEqualTo(3L);
 
         assertThat(histories.findAll()).extracting(MatchingHistory::getPairKey)
-                .containsExactlyInAnyOrder(MatchingHistory.pairKeyOf(1L, 2L), MatchingHistory.pairKeyOf(1L, 3L));
+                .containsExactlyInAnyOrder("1:2", "1:3"); // 이미 저장된 값과 같아야 하므로 형식을 고정한다
         Long matchingId = histories.findAll().stream()
                 .filter(history -> history.getPartnerId().equals(3L)).findFirst().orElseThrow().getId();
         assertThat(outbox.findAll()).singleElement().satisfies(event ->
@@ -341,6 +363,8 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
 
         assertThat(usages.claimOverdue(requestId, now, now.plusSeconds(30))).isEqualTo(1);
         assertThat(usages.claimOverdue(requestId, now, now.plusSeconds(30))).isZero();
+        // 가져간 쪽이 끝내지 못한 채 기한이 지나면 다시 가져간다
+        assertThat(usages.claimOverdue(requestId, now.plusSeconds(31), now.plusSeconds(61))).isEqualTo(1);
     }
 
     @Test
