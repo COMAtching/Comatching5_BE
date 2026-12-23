@@ -54,7 +54,8 @@ public class OrderGrantDispatcher {
 			}
 			RLock inventory = locks.length == 1 ? locks[0] : redis.getMultiLock(locks);
 			if (!inventory.tryLock(5, TimeUnit.SECONDS)) {
-				throw new IllegalStateException("재고 락 획득 실패");
+				log.warn("재고 락 대기 시간 초과로 다음 실행에서 지급 재시도 orderId={} attempt={}", id, attempt);
+				return;
 			}
 			try {
 				grants.grant(id, attempt); // 별도 Spring 빈이므로 반환 시점에 DB 커밋까지 끝난다.
