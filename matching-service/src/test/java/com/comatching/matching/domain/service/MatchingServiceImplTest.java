@@ -137,7 +137,7 @@ class MatchingServiceImplTest {
 	@Nested
 	@DisplayName("match 메서드")
 	class Match {
-		private final MatchingRequest request = new MatchingRequest(null, "IS", null, null, false, null);
+		private final MatchingRequest request = new MatchingRequest(null, "IS", null, null, true, null);
 		private final ProfileResponse myProfile = createProfile(1L, Gender.MALE);
 		private final List<ItemConsumption> consumptions = List.of(
 			new ItemConsumption(ItemType.MATCHING_TICKET, 1),
@@ -149,7 +149,7 @@ class MatchingServiceImplTest {
 			lenient().when(memberClient.getProfile(1L)).thenReturn(myProfile);
 			lenient().when(memberClient.getProfile(2L)).thenReturn(createProfileWithTags(2L, Gender.FEMALE));
 			lenient().when(memberClient.getProfile(3L)).thenReturn(createProfile(3L, Gender.FEMALE));
-			lenient().when(matchingItemPolicy.determine(any())).thenReturn(consumptions);
+			lenient().when(matchingItemPolicy.determine(request)).thenReturn(consumptions);
 		}
 
 		@Test

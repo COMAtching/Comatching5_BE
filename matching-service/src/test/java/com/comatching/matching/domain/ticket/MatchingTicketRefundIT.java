@@ -137,6 +137,16 @@ class MatchingTicketRefundIT extends MySqlContainerSupport {
     }
 
     @Test
+    @DisplayName("유료 옵션이 없으면 매칭권 한 장만 차감하고 완료한다")
+    void basicMatchUsesOnlyOneMatchingTicket() {
+        matching.match(1L, new MatchingRequest(null, "IS", null, null, false, null));
+
+        verify(itemClient).useItems(1L, only().getRequestId(), List.of(new ItemConsumption(ItemType.MATCHING_TICKET, 1)));
+        verify(itemClient, never()).refundUsage(any(), any());
+        assertThat(only().getStatus()).isEqualTo(COMPLETED);
+    }
+
+    @Test
     @DisplayName("같은 회원의 매칭도 요청마다 따로 차감하고, 실패한 요청만 환불한다")
     void eachMatchOfSameMemberIsIndependent() {
         given(processor.process(any(), any(), any())).willReturn(candidate(2L))
