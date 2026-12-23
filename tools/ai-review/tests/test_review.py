@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import report  # noqa: E402
 import review  # noqa: E402
 
 REPO = "COMAtching/Comatching5_BE"
@@ -32,6 +33,9 @@ class Base(unittest.TestCase):
         home = mock.patch.object(review, "HOME", self.snapshot)
         home.start()
         self.addCleanup(home.stop)
+        real = mock.patch.object(review, "codex", side_effect=AssertionError("테스트에서 Codex 를 부르면 안 된다"))
+        real.start()
+        self.addCleanup(real.stop)
 
     def change(self, *paths, diff="+x"):
         return review.Change("제목", "설명", self.snapshot, {p: diff for p in paths})
@@ -143,23 +147,162 @@ class Splitting(Base):
         self.assertNotIn("파일이름표식", trusted)
 
 
-class Publishing(Base):
-    def render(self, **extra):
-        results = self.review(self.change(CHAT), lambda *_: answer([CHAT], finding(**extra)))
-        return review.render(results, "a" * 40, [])
+def plan(risk="high", migrations=(), services=("item-service",)):
+    return {"risk": risk, "services": list(services), "reasons": {"결제·이용권": ["x"]} if risk == "high" else {},
+            "migrations": list(migrations)}
+
+
+def item(*ids, kind="know", advice="accept", **extra):
+    return {"ids": list(ids), "kind": kind, "advice": advice, "title": "쉬운 제목", "impact": "영향", "when": "상황", "reason": "이유", **extra}
+
+
+class Report(Base):
+    """책임자가 이 댓글만 보고 결정한다. 심각한 것을 숨기거나 안전해 보이게 하면 안 된다."""
+
+    def results(self, *found, roles=("correctness",)):
+        return self.review(self.change(CHAT), lambda prompt, *_: answer([CHAT], *(
+            found if any((review.HERE / f"prompts/{role}.md").read_text() in prompt for role in roles) else ())))
+
+    def body(self, results, *items, checks=(), change=None, blocks=0, ask=None):
+        change = change or self.change(CHAT)
+        change.plan = change.plan or plan()
+        ask = ask or (lambda *_: json.dumps({"items": list(items), "code_checks": list(checks)}))
+        digest, failed = review.summarize(change, results, self.settings, ask)
+        state = review.verdict(results)[0]
+        return report.render(change, results, state, digest, failed, blocks, "a" * 40, REPO, 7)
+
+    @staticmethod
+    def top(body):
+        return body.split("<details>")[0]
+
+    def test_clean_change_can_be_merged_without_reading_code(self):
+        conclusion, body = self.body(self.results())
+        self.assertEqual(conclusion, "머지해도 됩니다")
+        self.assertIn("🟢", body)
+        self.assertIn("**코드 볼 필요:** 없음", body)
+
+    def test_minor_facts_are_folded_but_kept(self):
+        _, body = self.body(self.results(finding()), item(1))
+        self.assertIn("🟢", body)
+        self.assertNotIn("쉬운 제목", self.top(body))
+        self.assertIn("쉬운 제목", body)
+        self.assertIn("major · 제목", body)
+
+    def test_decision_is_shown_first(self):
+        conclusion, body = self.body(self.results(finding()), item(1, kind="decide", advice="later"))
+        self.assertEqual(conclusion, "머지 전에 결정할 것 1개")
+        self.assertIn("🟡", body)
+        self.assertIn("머지하고 다음 PR에서 고치기", self.top(body))
+
+    def test_model_cannot_fold_what_two_reviewers_found_or_what_must_be_fixed_now(self):
+        two = self.results(finding(), roles=("correctness", "security"))
+        for kind in ("know", "test"):
+            self.assertIn("쉬운 제목", self.top(self.body(two, item(1, 2, kind=kind))[1]))
+        self.assertIn("쉬운 제목", self.top(self.body(self.results(finding()), item(1, advice="fix_now"))[1]))
+
+    def test_model_cannot_soften_a_blocker(self):
+        conclusion, body = self.body(self.results(finding("blocker")), item(1, kind="know", advice="accept"))
+        self.assertEqual(conclusion, "머지하지 마세요. 고칠 것 1개")
+        self.assertIn("🔴", body)
+        self.assertIn("머지 전에 고치기", self.top(body))
+        self.assertNotIn("그대로 두기", self.top(body))
+
+    def test_unusable_digest_shows_the_original_findings(self):
+        results = self.results(finding(), finding("major", title="두 번째"))
+        broken = {
+            "빠진 지적": [item(1)], "두 번 쓴 지적": [item(1, 2), item(2)], "없는 번호": [item(1, 2, 3)],
+            "빈 제목": [item(1, 2, title=" ")], "모르는 분류": [item(1, 2, kind="ignore")], "번호가 문자열": [item("1", 2)],
+        }
+        for name, items in broken.items():
+            with self.subTest(name):
+                conclusion, body = self.body(results, *items)
+                self.assertEqual(conclusion, "확인할 지적 2건")
+                self.assertIn("두 번째", self.top(body))
+                self.assertIn("**코드 볼 필요:** 판단하지 못함", body)
+        for name, reply in {"JSON 아님": "좋습니다", "배열": "[]", "null": "null"}.items():
+            with self.subTest(name):
+                self.assertEqual(self.body(results, ask=lambda *_: reply)[0], "확인할 지적 2건")
+
+    def test_failed_digest_never_looks_safe(self):
+        def crash(*_):
+            raise review.ReviewError("Codex 실행 실패")
+        conclusion, body = self.body(self.results(), ask=crash)
+        self.assertNotIn("🟢", body)
+        self.assertIn("판단하지 못", conclusion)
+        self.assertIn("🔴", self.body(self.results(finding("blocker")), ask=crash)[1])
+
+    def test_unfinished_review_is_not_green(self):
+        results = self.review(self.change(CHAT), lambda *_: "")
+        conclusion, body = self.body(results)
+        self.assertIn("⚠️", body)
+        self.assertIn("아직 머지하지 마세요", conclusion)
+        self.assertNotIn("**코드 볼 필요:** 없음", body)
+
+    def test_code_check_points_to_the_line(self):
+        check = {"file": CHAT, "line": 12, "question": "7일이 맞나?", "why": "규칙"}
+        conclusion, body = self.body(self.results(), checks=[check])
+        self.assertEqual(conclusion, "머지 전에 코드에서 확인할 곳 1곳")
+        self.assertIn(f"/blob/{'a' * 40}/{CHAT}#L12", body)
+        self.assertIn("**코드 볼 필요:** 있음 (1곳)", body)
+        self.assertIn("판단하지 못함", self.body(self.results(), checks=[{**check, "file": "../x"}])[1])
+
+    def test_sql_that_changes_existing_data_needs_a_look(self):
+        def checks(*sql):
+            change = self.change()
+            change.diffs = {"db/migrations/a.sql": "@@ -0,0 +1,9 @@\n" + "\n".join("+" + line for line in sql)}
+            return [c["line"] for c in report.forced_code_checks(change, [], 0)]
+        self.assertEqual(checks("CREATE TABLE a (id INT);", "DELETE FROM b;"), [2])
+        self.assertEqual(checks("ALTER TABLE a MODIFY b INT;"), [1])
+        self.assertEqual(checks("update a set b = 1;"), [1])
+        self.assertEqual(checks("CREATE TABLE a (", "  b INT, -- DROP 하지 않는다", "  FOREIGN KEY (b) REFERENCES c (d) ON DELETE CASCADE ON UPDATE CASCADE);"), [])
+
+    def test_repeated_blocks_ask_for_a_person(self):
+        results = self.results(finding("blocker"))
+        self.assertIn("**코드 볼 필요:** 없음", self.body(results, item(1), blocks=2)[1])
+        self.assertIn("3번째 막혔습니다", self.body(results, item(1), blocks=3)[1])
+
+    def test_blocks_are_counted_per_commit_until_it_passes(self):
+        self.assertEqual([review.count_blocks(1, sha, "failure") for sha in "aabc"], [1, 1, 2, 3])
+        self.assertEqual(review.count_blocks(2, "a", "failure"), 1)
+        review.count_blocks(1, "d", "error")
+        self.assertEqual(review.count_blocks(1, "e", "failure", save=False), 4)
+        review.count_blocks(1, "f", "success")
+        self.assertEqual(review.count_blocks(1, "g", "failure"), 1)
+
+    def test_steps_after_merge(self):
+        change = self.change("tools/ai-review/review.py")
+        change.plan = plan(migrations=["db/migrations/a.sql"])
+        steps = " ".join(report.todos(change))
+        for text in ("db/migrations/a.sql", "배포를 승인", "item-service", "install.sh"):
+            self.assertIn(text, steps)
+        change = self.change(CHAT)
+        change.plan = plan("low")
+        self.assertEqual(report.todos(change), [])
+        change.plan = None
+        self.assertIn("계산하지 못했습니다", report.todos(change)[0])
+
+    def test_low_risk_without_findings_does_not_spend_codex(self):
+        change = self.change(CHAT)
+        change.plan = plan("low")
+        ask = mock.Mock()
+        self.assertEqual(review.summarize(change, self.results(finding("minor")), self.settings, ask), (None, False))
+        ask.assert_not_called()
 
     def test_secrets_and_mentions_are_removed(self):
         token = "ghp_" + "a" * 36
-        body = self.render(why=f"@claude 를 불러라 {token} <!-- x -->", title="@team", file="`@a`.java")
-        self.assertNotIn(token, body)
-        self.assertNotIn("@claude", body)
-        self.assertNotIn("@team", body)
-        self.assertNotIn("<!-- x", body)
+        bad = f"@claude 를 불러라 {token} <!-- x -->"
+        _, body = self.body(self.results(finding(why=bad, title=bad, file="`@a`.java")),
+                            item(1, kind="decide", title=bad, impact=bad, when=bad, reason=bad),
+                            checks=[{"file": CHAT, "line": 1, "question": bad, "why": bad}])
+        for text in (token, "@claude", "@a", "<!-- x"):
+            self.assertNotIn(text, body)
+        self.assertTrue(body.startswith(report.MARKER))
 
-    def test_failure_is_visible(self):
-        body = self.render(severity="blocker")
-        self.assertTrue(body.startswith(review.MARKER))
-        self.assertIn(f"머지 전에 고칠 blocker {len(self.settings['roles'])}건", body)
+    def test_long_comment_keeps_the_conclusion_and_closes_the_fold(self):
+        _, body = self.body(self.results(finding(why="가" * 80_000)), item(1, kind="decide"))
+        self.assertLess(len(body), 65_000)
+        self.assertIn("### 결정할 것", body)
+        self.assertIn("</details>", body[-200:])
 
 
 class Pulls(Base):
@@ -215,7 +358,7 @@ class Pulls(Base):
     def test_reviewer_crash_marks_gate_as_error(self):
         github = mock.Mock()
         with mock.patch.object(review, "load_change", side_effect=RuntimeError("x")):
-            self.assertEqual(review.process(github, self.pull()), "error")
+            self.assertEqual(review.process(github, self.pull(), REPO), "error")
         self.assertEqual(github.set_status.call_args.args[1:3], (review.GATE, "error"))
 
     def test_stale_commit_does_not_overwrite_the_comment(self):
@@ -224,7 +367,7 @@ class Pulls(Base):
         change = self.change(CHAT)
         with mock.patch.object(review, "load_change", return_value=change), \
                 mock.patch.object(review, "review", return_value=[]):
-            review.process(github, self.pull())
+            review.process(github, self.pull(), REPO)
         github.comment.assert_not_called()
 
 
@@ -267,18 +410,19 @@ class AutoMerge(Base):
         (self.snapshot / "deploy").mkdir(exist_ok=True)
         (self.snapshot / "deploy/plan.py").write_text("def make_plan(*_):\n    return {'risk': 'low'}\n")
         with mock.patch.object(review, "ROOT", self.snapshot), mock.patch.object(review, "outdated", return_value=outdated):
-            return review.low_risk("a", "b", list(paths))
+            return review.low_risk(review.deploy_plan("a", "b"), list(paths))
 
     def merged_after(self, *findings, auto_merge=True):
         """검증부터 다음 확인까지 이어서 실행한다."""
         change = self.change(CHAT)
-        change.low_risk = True
+        change.low_risk, change.plan = True, plan("low")
         states = {}
         self.github.set_status.side_effect = lambda sha, context, state, _: states.update({context: state})
         self.github.gate_state.side_effect = lambda sha: states.get(review.GATE)
         results = self.review(change, lambda *_: answer([CHAT], *findings))
         with mock.patch.object(review, "load_change", return_value=change), \
-                mock.patch.object(review, "review", return_value=results):
+                mock.patch.object(review, "review", return_value=results), \
+                mock.patch.object(review, "summarize", return_value=(None, bool(findings))):
             review.poll(self.github, REPO)
         with mock.patch.object(review, "load_settings", return_value={**self.settings, "auto_merge": auto_merge}):
             review.poll(self.github, REPO)
@@ -321,7 +465,7 @@ class AutoMerge(Base):
 
     def test_missing_classifier_means_no_auto_merge(self):
         with mock.patch.object(review, "ROOT", self.snapshot):
-            self.assertFalse(review.low_risk("a", "b", ["docs/a.md"]))
+            self.assertFalse(review.low_risk(review.deploy_plan("a", "b"), ["docs/a.md"]))
 
     def test_waits_for_tests_then_merges_the_reviewed_commit(self):
         review.update_ready(1, "a" * 40)

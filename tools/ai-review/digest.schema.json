@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items", "code_checks"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ids", "kind", "title", "impact", "when", "advice", "reason"],
+        "properties": {
+          "ids": {"type": "array", "items": {"type": "integer"}},
+          "kind": {"type": "string", "enum": ["decide", "know", "test"]},
+          "title": {"type": "string"},
+          "impact": {"type": "string"},
+          "when": {"type": "string"},
+          "advice": {"type": "string", "enum": ["fix_now", "later", "accept"]},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "code_checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "question", "why"],
+        "properties": {
+          "file": {"type": "string"},
+          "line": {"type": "integer"},
+          "question": {"type": "string"},
+          "why": {"type": "string"}
+        }
+      }
+    }
+  }
+}
