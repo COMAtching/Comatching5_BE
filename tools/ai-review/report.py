@@ -18,8 +18,8 @@ ICON = {"success": "✅", "failure": "❌", "error": "⚠️"}
 
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|\b(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{12,}"
-    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+|discord(app)?\.com/api/webhooks/\S+", re.S)
+    r"|(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{12,}"
+    r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+|discord(app)?\.com/api/webhooks/\S+", re.S)
 MAX_DIGEST = 30_000           # 이보다 긴 정리는 정리가 아니다. 댓글 한도도 넘길 수 있다
 MAX_SQL_CHECKS = 10
 NEARBY_LINES = 3
@@ -30,7 +30,7 @@ NOT_DEPLOYED = re.compile(r"^(docs|tools)/|\.md$|^\.gitignore$")
 # 이미 있는 데이터나 열을 지우거나 바꾸는 SQL. 열·인덱스 추가는 흔하고 되돌릴 수 있어 넣지 않는다. 잠금 같은
 # 운영 영향은 DB·운영 검증자가 본다. 외래 키 옵션과 잠금 조회도 해당하지 않는다.
 DESTRUCTIVE = re.compile(
-    r"(?<!\bON )(?<!\bFOR )\b(DROP|DELETE|TRUNCATE|UPDATE|MODIFY|CHANGE|RENAME|REPLACE|ALTER\s+COLUMN)\b", re.I)
+    r"(?<!\bON )(?<!\bFOR )\b(DROP|DELETE|TRUNCATE|UPDATE|MODIFY|CHANGE|RENAME|REPLACE|CONVERT\s+TO|ALTER\s+(?!TABLE\b)\w+)\b", re.I)
 
 
 @dataclass
@@ -94,8 +94,8 @@ def parse(text, results, snapshot, files):
     if len(checks) > MAX_CODE_CHECKS:
         raise ValueError("코드에서 볼 곳이 너무 많음")
     for check in checks:
-        file = snapshot / check["file"]
-        if check["file"] not in files or not file.is_file():
+        file = (snapshot / check["file"]).resolve()   # PR 이 넣은 바로가기로 작업 폴더 밖을 읽지 않는다
+        if check["file"] not in files or not file.is_relative_to(snapshot.resolve()) or not file.is_file():
             raise ValueError("이 PR 에 없는 파일")
         if type(check["line"]) is not int or not 1 <= check["line"] <= len(file.read_text(encoding="utf-8", errors="replace").splitlines()):
             raise ValueError("파일에 없는 줄")
@@ -125,8 +125,8 @@ def forced_code_checks(change, results, blocks):
         if "\nnew file mode" not in diff:
             checks.append({"file": path, "line": added[0][0] if added else 1, "question": "이미 운영에 적용한 SQL을 고친 것인가?",
                            "why": "적용한 뒤에 고친 내용은 운영 DB에 저절로 반영되지 않습니다. 다시 실행하면 오류가 나거나 데이터가 바뀔 수 있습니다."})
-        elif line := next((n for n, text in added if DESTRUCTIVE.search(text.split("--")[0])), None):
-            checks.append({"file": path, "line": line, "question": "지우거나 바꾸는 데이터의 범위가 의도한 것과 같은가?",
+        elif match := DESTRUCTIVE.search(sql := "\n".join(text.split("--")[0] for _, text in added)):  # 여러 줄로 나눠 써도 찾는다
+            checks.append({"file": path, "line": added[sql.count("\n", 0, match.start())][0], "question": "지우거나 바꾸는 데이터의 범위가 의도한 것과 같은가?",
                            "why": "이미 있는 데이터나 테이블을 바꿔, 배포를 되돌려도 복구되지 않을 수 있습니다."})
     if len(checks) > MAX_SQL_CHECKS:
         checks = checks[:MAX_SQL_CHECKS - 1] + [{**checks[MAX_SQL_CHECKS - 1], "question": f"이 파일부터 SQL {len(checks) - MAX_SQL_CHECKS + 1}개도 범위가 의도한 것과 같은가?"}]
@@ -155,12 +155,14 @@ def todos(change):
     if deployed(change) and plan and plan["risk"] == "high":
         services = f"교체되는 서비스: {', '.join(plan['services'])}" if plan["services"] else "교체되는 서비스는 없습니다"
         steps.append(f"**머지 후:** GitHub Actions에서 배포를 승인합니다. {services}. 승인이 필요한 이유: {', '.join(plan['reasons'])}")
+    if "docker-compose.prod.yml" in [*change.diffs, *change.skipped]:
+        steps.append("**배포할 때:** 운영 설정(`docker-compose.prod.yml`)이 바뀌어, 위 목록에 없는 서비스도 다시 시작될 수 있습니다.")
     if any(path == own or path.startswith(own + "/") for path in [*change.diffs, *change.skipped] for own in REVIEWER_PATHS):
         steps.append("**머지 후:** 검증기 기준이 바뀌었으므로 관리자 Mac에서 `./tools/ai-review/install.sh` 를 다시 실행합니다.")
     return steps
 
 
-def headline(state, results, digest, digest_failed, checks):
+def headline(state, results, digest, digest_failed, checks, unreviewed=False):
     """(아이콘, 한 줄 결론). digest 가 None 이면 정리하지 못했거나 정리할 것이 없었다."""
     blockers = sum(len(r.blocking) for r in results)
     majors = sum(len(r.of("major")) for r in results)
@@ -169,6 +171,8 @@ def headline(state, results, digest, digest_failed, checks):
         return "🔴", f"머지하지 마세요. 고칠 것 {count}개"
     if state == "error":
         return "⚠️", "검증이 끝나지 않았습니다. 아직 머지하지 마세요"
+    if unreviewed:
+        return "🟡", "AI가 검증하지 않는 파일만 바뀌었습니다. 직접 확인하세요"
     if digest_failed:
         return "🟡", f"확인할 지적 {majors}건" if majors else "코드를 볼 필요가 있는지 판단하지 못했습니다"
     decisions = len([i for i in digest.items if i["kind"] == "decide"]) if digest else 0
@@ -210,10 +214,11 @@ def item_lines(number, item):
 def render(change, results, state, digest, digest_failed, blocks, sha, repo, number, auto_merge=False):
     """(상태 체크에 쓸 한 줄 결론, 댓글)"""
     checks = forced_code_checks(change, results, blocks) + (digest.code_checks if digest else [])
-    icon, conclusion = headline(state, results, digest, digest_failed, checks)
     risk = change.plan["risk"] if change.plan else None
-    look = f"있음 ({len(checks)}곳)" if checks else "판단하지 못함" if digest_failed or state == "error" else "없음"
-    deploy = {"high": "승인해야 배포됨", "low": "머지하면 자동 배포"}.get(risk, "계산하지 못함") if deployed(change) else "없음"
+    unreviewed = not results and deployed(change) and risk != "low"
+    icon, conclusion = headline(state, results, digest, digest_failed, checks, unreviewed)
+    look = f"있음 ({len(checks)}곳)" if checks else "판단하지 못함" if digest_failed or unreviewed or state == "error" else "없음"
+    deploy = {"high": "승인해야 배포됨", "low": "자동 배포 예상"}.get(risk, "계산하지 못함") if deployed(change) else "없음"
     lines = [MARKER, f"## {icon} {conclusion}", "",
              f"**코드 볼 필요:** {look} · **배포:** {deploy} · **검증한 커밋:** `{sha[:10]}`"]
 
@@ -246,8 +251,8 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, num
                       f"  - 이유: {line_of(check['why'])}"]
     if steps := todos(change):
         lines += ["", "### 하실 일", *(f"{index}. {step}" for index, step in enumerate(steps, 1))]
-        if deployed(change):
-            lines += ["", "이 PR만 놓고 계산한 예상입니다. 앞선 배포가 거절되거나 실패했다면 그 변경도 함께 배포되므로, 승인할 때 GitHub Actions의 배포 계획을 따르세요."]
+    if deployed(change):
+        lines += ["", "배포 안내는 이 PR만 놓고 계산한 예상입니다. 앞선 배포가 거절되거나 실패했다면 그 변경도 함께 배포되므로, 승인할 때 GitHub Actions의 배포 계획을 따르세요."]
 
     for kind, title in (("know", "알아둘 것"), ("test", "테스트 제안")):
         if of(kind):
@@ -256,6 +261,8 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, num
                 for i in of(kind)])
 
     body = "\n".join(lines)
+    if len(body) > MAX_COMMENT:
+        body = body[:MAX_COMMENT] + "\n\n(길어서 잘렸습니다.)"
     if results:
         raw, room = "\n".join(raw_findings(results)), MAX_COMMENT - len(body)
         if len(raw) > room:
