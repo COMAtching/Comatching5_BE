@@ -451,8 +451,9 @@ def process(github, pull, repo, dry_run=False):
             digest, digest_failed = summarize(change, results, settings)  # 소스를 읽으므로 임시 폴더가 있는 동안 한다
         state, description = verdict(results)
         auto_merge = can_auto_merge(change, results, settings)
+        latest = dry_run or github.pull(number)["head"]["sha"] == sha
         conclusion, body = report.render(change, results, state, digest, digest_failed,
-                                         count_blocks(number, sha, state, save=not dry_run), sha, repo, number, auto_merge)
+                                         count_blocks(number, sha, state, save=latest and not dry_run), sha, repo, number, auto_merge)
         if outdated():
             body += "\n\n설치한 검증기가 `main` 의 기준과 다릅니다. `install.sh` 를 다시 실행하세요. 그 전에는 자동 머지하지 않습니다."
         if dry_run:
@@ -461,7 +462,7 @@ def process(github, pull, repo, dry_run=False):
         for result in results:
             detail = result.error or f"blocker {len(result.blocking)}건, major {len(result.of('major'))}건"
             github.set_status(sha, f"AI 검증 / {result.role['name']}", result.state, detail)
-        if github.pull(number)["head"]["sha"] == sha:
+        if latest:
             github.comment(number, body)
     except Exception as error:
         if not dry_run:

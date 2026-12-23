@@ -286,7 +286,11 @@ class Report(Base):
             change = self.change()
             change.diffs = {"db/migrations/a.sql": f"diff --git\n{header}\n+++ b/a.sql\n@@ -0,0 +1,9 @@\n" + "\n".join("+" + s for s in sql)}
             return [c["line"] for c in report.forced_code_checks(change, [], 0)]
-        self.assertEqual(checks("ALTER TABLE a", "  ALTER COLUMN b SET DEFAULT 1;"), [2])
+        for sql in (["ALTER COLUMN b SET DEFAULT 1;"], ["ALTER b SET DEFAULT 1;"], ["ALTER", "COLUMN b SET DEFAULT 1;"],
+                    ["CONVERT TO CHARACTER SET utf8mb4;"], ["DROP COLUMN b;"]):
+            self.assertEqual(checks("-- 설명", "ALTER TABLE a", *sql), [3], sql)
+        self.assertEqual(checks("DROP TABLE a;"), [1])
+        self.assertEqual(checks("ALTER TABLE a ADD COLUMN b INT NULL, ADD INDEX c (b);"), [])
         # 조건만 고쳐도 이미 적용한 SQL 이 달라진 것이다
         self.assertEqual(checks("WHERE id > 0;", header='--- "a/\\355\\225\\234.sql"'), [1])
         self.assertEqual(checks("DELETE FROM b;", header="deleted file mode 100644\n--- a/a.sql"), [])
@@ -351,8 +355,35 @@ class Report(Base):
             self.assertFalse(review.summarize(change, self.results(finding(severity)), self.settings, ask)[1])
             ask.assert_called_once()
 
+    def test_unreviewed_high_risk_change_is_not_green(self):
+        def show(risk, path="gradle/wrapper/gradle-wrapper.jar"):
+            change = self.change()
+            change.skipped, change.plan = [path], plan(risk)
+            return report.render(change, [], "success", None, False, 0, "a" * 40, REPO, 7)
+        conclusion, body = show("high")
+        self.assertIn("직접 확인하세요", conclusion)
+        self.assertNotIn("🟢", body)
+        self.assertIn("**코드 볼 필요:** 판단하지 못함", body)
+        self.assertIn("🟢", show("high", "docs/a.md")[1])
+
+    def test_link_out_of_the_source_folder_is_not_read(self):
+        with tempfile.TemporaryDirectory() as outside:
+            (Path(outside) / "secret").write_text("x\n" * 9)
+            (self.snapshot / "link.java").symlink_to(Path(outside) / "secret")
+            change = self.change("link.java")
+            _, body = self.body(self.results(), checks=[{"file": "link.java", "line": 1, "question": "q", "why": "w"}], change=change)
+        self.assertIn("판단하지 못함", body)
+
+    def test_every_deployed_change_says_the_plan_is_an_estimate(self):
+        change = self.change("docker-compose.prod.yml")
+        change.plan = plan("low")
+        _, body = self.body(self.results(), change=change)
+        self.assertIn("자동 배포 예상", body)
+        self.assertIn("앞선 배포가 거절", body)
+        self.assertIn("다시 시작될 수 있습니다", body)
+
     def test_secret_in_a_file_name_is_not_linked(self):
-        for path in ("a/ghp_" + "a" * 36 + ".java", "https://discord.com/api/webhooks/123/" + "tokentoken"):
+        for path in ("a/ghp_" + "a" * 36 + ".java", "a/test_ghp_" + "a" * 36 + ".java", "https://discord.com/api/webhooks/123/" + "tokentoken"):
             _, body = self.body(self.results(finding("blocker", file=path)), item(1), blocks=3)
             self.assertIn("코드에서 확인할 곳", body)
             self.assertNotIn("ghp_", body)
@@ -377,6 +408,9 @@ class Report(Base):
         self.assertLess(len(body), 65_000)
         self.assertIn("### 결정할 것", body)
         self.assertIn("</details>", body[-200:])
+        _, body = self.body(self.results(finding()), item(1, kind="decide", impact="<" * 17_000))
+        self.assertLess(len(body), 65_000)
+        self.assertIn("### 결정할 것", body)
 
 
 class Pulls(Base):
@@ -481,6 +515,7 @@ class Pulls(Base):
                 mock.patch.object(review, "review", return_value=[]):
             review.process(github, self.pull(), REPO)
         github.comment.assert_not_called()
+        self.assertEqual(review.read_state("blocks.json"), {})
 
 
 class AutoMerge(Base):
