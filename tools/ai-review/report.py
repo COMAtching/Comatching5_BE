@@ -20,10 +20,16 @@ SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|\b(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{12,}"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+|discord(app)?\.com/api/webhooks/\S+", re.S)
-REINSTALL = re.compile(r"^tools/ai-review/|^deploy/plan\.py$|^docs/code-review-guidelines\.md$")
-# 이미 있는 데이터를 지우거나 바꾸는 SQL. 외래 키 옵션과 잠금 조회는 해당하지 않는다.
+MAX_DIGEST = 30_000           # 이보다 긴 정리는 정리가 아니다. 댓글 한도도 넘길 수 있다
+MAX_SQL_CHECKS = 10
+NEARBY_LINES = 3
+# 이 경로가 바뀌면 관리자 Mac 에 다시 설치해야 한다.
+REVIEWER_PATHS = ("tools/ai-review", "deploy/plan.py", "docs/code-review-guidelines.md")
+# deploy.yml 의 paths-ignore 와 같다. 이것만 바뀐 머지는 배포하지 않는다.
+NOT_DEPLOYED = re.compile(r"^(docs|tools)/|\.md$|^\.gitignore$")
+# 이미 있는 데이터나 테이블을 바꾸는 SQL. 외래 키 옵션과 잠금 조회는 해당하지 않는다.
 DESTRUCTIVE = re.compile(
-    r"(?<!\bON )(?<!\bFOR )\b(DROP|DELETE|TRUNCATE|UPDATE|MODIFY|CHANGE|RENAME|REPLACE)\b", re.I)
+    r"(?<!\bON )(?<!\bFOR )\b(DROP|DELETE|TRUNCATE|UPDATE|MODIFY|CHANGE|RENAME|REPLACE|ALTER\s+COLUMN)\b", re.I)
 
 
 @dataclass
@@ -54,8 +60,17 @@ def serious(results):
 
 # ---------- 모델이 정리한 결과 ----------
 
+def found_by_others(source, findings):
+    """다른 검증자도 같은 곳을 지적했는가. 모델이 묶지 않고 따로 적어도 알아챈다."""
+    finding, role = source
+    return any(other_role != role and other["file"] == finding["file"] and abs(other["line"] - finding["line"]) <= NEARBY_LINES
+               for other, other_role in findings)
+
+
 def parse(text, findings, files):
-    """형식이 틀리거나 지적이 하나라도 빠지면 ValueError. 심각한 지적은 접히지 않게 올린다."""
+    """형식이 틀리거나 지적이 하나라도 빠지면 예외를 낸다. 심각한 지적은 접히지 않게 올린다."""
+    if len(text) > MAX_DIGEST:
+        raise ValueError("정리한 글이 너무 김")
     data = json.loads(text)
     items, checks = data["items"], data["code_checks"]
     if not isinstance(items, list) or not isinstance(checks, list):
@@ -73,7 +88,7 @@ def parse(text, findings, files):
         item["roles"] = sorted({role for _, role in sources})
         if any(finding["severity"] == "blocker" for finding, _ in sources):
             item["kind"] = "fix"
-        elif len(item["roles"]) > 1 or item["advice"] == "fix_now":
+        elif any(found_by_others(source, findings) for source in sources) or len(item["roles"]) > 1 or item["advice"] == "fix_now":
             item["kind"] = "decide"      # 여러 검증자가 따로 찾았거나 지금 고치라는 것을 접어 두지 않는다
     if len(checks) > MAX_CODE_CHECKS:
         raise ValueError("코드에서 볼 곳이 너무 많음")
@@ -100,12 +115,17 @@ def forced_code_checks(change, results, blocks):
     """모델의 판단과 관계없이 사람이 봐야 하는 곳"""
     checks = []
     for path, diff in change.diffs.items():
-        if path.endswith(".sql"):
-            for number, line in added_lines(diff):
-                if DESTRUCTIVE.search(line.split("--")[0]):
-                    checks.append({"file": path, "line": number, "question": "지우거나 바꾸는 데이터의 범위가 의도한 것과 같은가?",
-                                   "why": "이미 있는 데이터나 테이블을 바꿔, 배포를 되돌려도 복구되지 않을 수 있습니다."})
-                    break
+        if not path.endswith(".sql") or "\ndeleted file mode" in diff:
+            continue
+        added = list(added_lines(diff))
+        if "\n--- a/" in diff:
+            checks.append({"file": path, "line": added[0][0] if added else 1, "question": "이미 운영에 적용한 SQL을 고친 것인가?",
+                           "why": "적용한 뒤에 고친 내용은 운영 DB에 저절로 반영되지 않습니다. 다시 실행하면 오류가 나거나 데이터가 바뀔 수 있습니다."})
+        elif line := next((n for n, text in added if DESTRUCTIVE.search(text.split("--")[0])), None):
+            checks.append({"file": path, "line": line, "question": "지우거나 바꾸는 데이터의 범위가 의도한 것과 같은가?",
+                           "why": "이미 있는 데이터나 테이블을 바꿔, 배포를 되돌려도 복구되지 않을 수 있습니다."})
+    if len(checks) > MAX_SQL_CHECKS:
+        checks = checks[:MAX_SQL_CHECKS - 1] + [{**checks[MAX_SQL_CHECKS - 1], "question": f"이 파일부터 SQL {len(checks) - MAX_SQL_CHECKS + 1}개도 범위가 의도한 것과 같은가?"}]
     if blocks >= REPEATED_BLOCKS:
         checks += [{"file": f["file"], "line": f["line"], "question": "지금 방식을 계속 고칠지, 설계를 바꿀지 정해야 하나?",
                     "why": f"이 PR은 {blocks}번째 막혔습니다. AI끼리 고쳐서 끝나지 않는 문제일 수 있습니다."}
@@ -113,23 +133,30 @@ def forced_code_checks(change, results, blocks):
     return checks
 
 
+def deployed(change):
+    return not all(NOT_DEPLOYED.search(path) for path in [*change.diffs, *change.skipped])
+
+
 def todos(change):
     """머지한 뒤 책임자가 직접 해야 하는 일"""
     steps, plan = [], change.plan
-    if plan is None:
-        return ["배포 계획을 계산하지 못했습니다. 배포를 승인할 때 GitHub Actions 화면의 배포 계획을 확인하세요."]
-    if plan["migrations"]:
-        steps.append(f"**배포 승인 전:** 운영 DB에 SQL {len(plan['migrations'])}개를 적용합니다. 빠뜨리면 새 버전이 켜지지 않습니다. "
-                     + ", ".join(code(path) for path in plan["migrations"]))
-    if plan["risk"] == "high":
+    if not deployed(change):
+        pass
+    elif plan is None:
+        steps.append("**배포 승인 전:** 배포 계획을 계산하지 못했습니다. GitHub Actions의 배포 계획을 확인하세요.")
+    elif plan["migrations"]:
+        shown = ", ".join(code(path) for path in plan["migrations"][:MAX_SQL_CHECKS])
+        more = f" 외 {len(plan['migrations']) - MAX_SQL_CHECKS}개" if len(plan["migrations"]) > MAX_SQL_CHECKS else ""
+        steps.append(f"**배포 승인 전:** 아래 SQL 중 운영 DB에 아직 적용하지 않은 것을 적용합니다. 빠뜨리면 새 버전이 켜지지 않습니다. {shown}{more}")
+    if deployed(change) and plan and plan["risk"] == "high":
         services = f"교체되는 서비스: {', '.join(plan['services'])}" if plan["services"] else "교체되는 서비스는 없습니다"
         steps.append(f"**머지 후:** GitHub Actions에서 배포를 승인합니다. {services}. 승인이 필요한 이유: {', '.join(plan['reasons'])}")
-    if any(REINSTALL.search(path) for path in [*change.diffs, *change.skipped]):
+    if any(path == own or path.startswith(own + "/") for path in [*change.diffs, *change.skipped] for own in REVIEWER_PATHS):
         steps.append("**머지 후:** 검증기 기준이 바뀌었으므로 관리자 Mac에서 `./tools/ai-review/install.sh` 를 다시 실행합니다.")
     return steps
 
 
-def headline(state, results, digest, checks):
+def headline(state, results, digest, digest_failed, checks):
     """(아이콘, 한 줄 결론). digest 가 None 이면 정리하지 못했거나 정리할 것이 없었다."""
     blockers = sum(len(r.blocking) for r in results)
     majors = sum(len(r.of("major")) for r in results)
@@ -138,8 +165,8 @@ def headline(state, results, digest, checks):
         return "🔴", f"머지하지 마세요. 고칠 것 {count}개"
     if state == "error":
         return "⚠️", "검증이 끝나지 않았습니다. 아직 머지하지 마세요"
-    if digest is None and majors:
-        return "🟡", f"확인할 지적 {majors}건"
+    if digest_failed:
+        return "🟡", f"확인할 지적 {majors}건" if majors else "코드를 볼 필요가 있는지 판단하지 못했습니다"
     decisions = len([i for i in digest.items if i["kind"] == "decide"]) if digest else 0
     parts = [f"결정할 것 {decisions}개"] if decisions else []
     if checks:
@@ -179,12 +206,10 @@ def item_lines(number, item):
 def render(change, results, state, digest, digest_failed, blocks, sha, repo, number, auto_merge=False):
     """(상태 체크에 쓸 한 줄 결론, 댓글)"""
     checks = forced_code_checks(change, results, blocks) + (digest.code_checks if digest else [])
-    icon, conclusion = headline(state, results, digest, checks)
-    if digest_failed and icon == "🟢":
-        icon, conclusion = "🟡", "코드를 볼 필요가 있는지 판단하지 못했습니다"
-    risk = change.plan and change.plan["risk"]
+    icon, conclusion = headline(state, results, digest, digest_failed, checks)
+    risk = change.plan["risk"] if change.plan else None
     look = f"있음 ({len(checks)}곳)" if checks else "판단하지 못함" if digest_failed or state == "error" else "없음"
-    deploy = {"high": "승인해야 배포됨", "low": "머지하면 자동 배포"}.get(risk, "계산하지 못함")
+    deploy = {"high": "승인해야 배포됨", "low": "머지하면 자동 배포"}.get(risk, "계산하지 못함") if deployed(change) else "없음"
     lines = [MARKER, f"## {icon} {conclusion}", "",
              f"**코드 볼 필요:** {look} · **배포:** {deploy} · **검증한 커밋:** `{sha[:10]}`"]
 
@@ -192,7 +217,7 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, num
         lines += ["", f"Claude Code에 `#{number} AI 지적 고쳐 줘` 라고 하면 됩니다. 고친 커밋은 처음부터 다시 검증합니다."]
     elif state == "error":
         failed = ", ".join(r.role["name"] for r in results if r.error)
-        lines += ["", f"끝내지 못한 검증자: {failed}. 자동으로 한 번 더 시도합니다. 그 뒤에도 이 표시가 남아 있으면 "
+        lines += ["", f"끝내지 못한 검증자: {failed}. 같은 커밋은 자동으로 두 번까지만 시도합니다. 30분이 지나도 이 표시가 남아 있으면 "
                       f"Claude Code에 `#{number} 검증 다시 돌려 줘` 라고 하세요."]
     elif auto_merge:
         lines += ["", "필수 테스트가 통과하면 자동으로 머지합니다. 원하지 않으면 PR을 초안으로 바꾸세요."]
@@ -209,11 +234,15 @@ def render(change, results, state, digest, digest_failed, blocks, sha, repo, num
     if checks:
         lines += ["", "### 코드에서 확인할 곳"]
         for check in checks:
-            url = f"https://github.com/{repo}/blob/{sha}/{quote(check['file'])}#L{check['line']}"
-            lines += [f"- [{code(check['file'].rsplit('/', 1)[-1] + ':' + str(check['line']))}]({url}) {line_of(check['question'])}",
+            place = code(check["file"].rsplit("/", 1)[-1] + ":" + str(check["line"]))
+            if not SECRET.search(check["file"]):  # 주소는 지우면 열리지 않으므로 링크를 걸지 않는다
+                place = f"[{place}](https://github.com/{repo}/blob/{sha}/{quote(check['file'])}#L{check['line']})"
+            lines += [f"- {place} {line_of(check['question'])}",
                       f"  - 이유: {line_of(check['why'])}"]
     if steps := todos(change):
         lines += ["", "### 하실 일", *(f"{index}. {step}" for index, step in enumerate(steps, 1))]
+        if deployed(change):
+            lines += ["", "이 PR만 놓고 계산한 예상입니다. 앞선 배포가 거절되거나 실패했다면 그 변경도 함께 배포되므로, 승인할 때 GitHub Actions의 배포 계획을 따르세요."]
 
     for kind, title in (("know", "알아둘 것"), ("test", "테스트 제안")):
         if of(kind):
