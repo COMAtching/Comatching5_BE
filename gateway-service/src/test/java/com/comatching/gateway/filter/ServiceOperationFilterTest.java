@@ -90,10 +90,17 @@ class ServiceOperationFilterTest {
 		return ClientResponse.create(status).header("Content-Type", "application/json").body(body).build();
 	}
 
-	/** 통과하면 null, 막히면 게이트웨이가 돌려준 상태 코드다. */
 	private static HttpStatusCode request(ServiceOperationFilter gate) {
-		var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/rooms"));
-		gate.filter(exchange, next -> Mono.empty()).block();
+		return request(gate, "/api/chat/rooms");
+	}
+
+	/** 뒤의 서비스까지 전달된 요청만 200 이 된다. */
+	private static HttpStatusCode request(ServiceOperationFilter gate, String path) {
+		var exchange = MockServerWebExchange.from(MockServerHttpRequest.get(path));
+		gate.filter(exchange, next -> {
+			next.getResponse().setStatusCode(HttpStatus.OK);
+			return Mono.empty();
+		}).block();
 		return exchange.getResponse().getStatusCode();
 	}
 
@@ -107,10 +114,10 @@ class ServiceOperationFilterTest {
 				calls.incrementAndGet();
 				return Mono.just(reply(HttpStatus.OK, body.get()));
 			});
-			assertThat(request(gate)).isNull();
+			assertThat(request(gate)).isEqualTo(HttpStatus.OK);
 			body.set(CLOSED);
 			clock.advanceTimeBy(Duration.ofMillis(999));
-			assertThat(request(gate)).isNull();
+			assertThat(request(gate, "/api/auth/signup")).isEqualTo(HttpStatus.OK);
 			assertThat(calls).hasValue(1);
 
 			clock.advanceTimeBy(Duration.ofMillis(1));
@@ -118,8 +125,12 @@ class ServiceOperationFilterTest {
 			assertThat(calls).hasValue(2);
 
 			body.set(OPEN);
-			clock.advanceTimeBy(Duration.ofSeconds(1));
-			assertThat(request(gate)).isNull();
+			clock.advanceTimeBy(Duration.ofMillis(999));
+			assertThat(request(gate, "/api/auth/signup")).isEqualTo(HttpStatus.CONFLICT);
+			assertThat(calls).hasValue(2);
+
+			clock.advanceTimeBy(Duration.ofMillis(1));
+			assertThat(request(gate)).isEqualTo(HttpStatus.OK);
 			assertThat(calls).hasValue(3);
 		} finally {
 			VirtualTimeScheduler.reset();
@@ -154,7 +165,7 @@ class ServiceOperationFilterTest {
 			Mono.just(reply(HttpStatus.OK, OPEN))));
 		var gate = gate(replies::poll);
 		for (int i = 0; i < 4; i++) assertThat(request(gate)).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-		assertThat(request(gate)).isNull();
+		assertThat(request(gate)).isEqualTo(HttpStatus.OK);
 		assertThat(replies).isEmpty();
 	}
 
@@ -165,15 +176,16 @@ class ServiceOperationFilterTest {
 			var replies = new ArrayDeque<>(List.of(Mono.just(reply(HttpStatus.OK, OPEN)), Mono.<ClientResponse>never(),
 				Mono.just(reply(HttpStatus.OK, OPEN))));
 			var gate = gate(replies::poll);
-			assertThat(request(gate)).isNull();
+			assertThat(request(gate)).isEqualTo(HttpStatus.OK);
 			clock.advanceTimeBy(Duration.ofSeconds(1));
 
 			var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/rooms"));
 			gate.filter(exchange, next -> Mono.empty()).subscribe();
+			clock.advanceTimeBy(Duration.ofMillis(1999));
 			assertThat(exchange.getResponse().getStatusCode()).isNull();
-			clock.advanceTimeBy(Duration.ofSeconds(2));
+			clock.advanceTimeBy(Duration.ofMillis(1));
 			assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-			assertThat(request(gate)).isNull();
+			assertThat(request(gate)).isEqualTo(HttpStatus.OK);
 		} finally {
 			VirtualTimeScheduler.reset();
 		}
