@@ -33,12 +33,19 @@ public class ServiceOperationFilter implements GlobalFilter, Ordered {
 		"/api/auth/logout", "/api/auth/reissue", "/api/public/operations", "/api/public/operations/stream",
 		"/api/public/operations/LOGIN", "/api/public/operations/CHAT", "/api/public/operations/MATCHING",
 		"/api/public/operations/SHOP_PAYMENT");
-	private final WebClient owner;
+	private static final Duration STATE_TTL = Duration.ofSeconds(1);
+	private final Mono<FeatureState> loginState;
 	private final ObjectMapper json;
 
 	public ServiceOperationFilter(WebClient.Builder builder, @Value("${user-service.url:http://localhost:9000}") String url,
 		ObjectMapper json) {
-		this.owner = builder.baseUrl(url).build();
+		// 요청마다 회원 서비스와 DB 를 거치지 않도록 확인된 상태만 잠깐 재사용한다. 동시에 온 요청은 조회 한 번을 나눠 쓴다.
+		// 실패와 빈 응답은 저장하지 않는다. 상태를 모르면 열지 않고, 다음 요청이 바로 다시 확인한다.
+		this.loginState = builder.baseUrl(url).build().get().uri("/api/public/operations/LOGIN")
+			.retrieve().bodyToMono(FeatureState.class)
+			.filter(s -> s.feature() == Feature.LOGIN)
+			.timeout(Duration.ofSeconds(2))
+			.cache(state -> STATE_TTL, error -> Duration.ZERO, () -> Duration.ZERO);
 		this.json = json;
 	}
 
@@ -52,9 +59,7 @@ public class ServiceOperationFilter implements GlobalFilter, Ordered {
 		if ((route != null && ADMIN_ROUTES.contains(route.getId())) || CONTROL_PATHS.contains(path)) {
 			return chain.filter(exchange);
 		}
-		return owner.get().uri("/api/public/operations/LOGIN").retrieve().bodyToMono(FeatureState.class)
-			.filter(s -> s.feature() == Feature.LOGIN)
-			.timeout(Duration.ofSeconds(2)).onErrorResume(e -> Mono.empty())
+		return loginState.onErrorResume(e -> Mono.empty())
 			.map(Optional::of).defaultIfEmpty(Optional.empty())
 			.flatMap(result -> {
 				if (result.isEmpty()) return reject(exchange, GeneralErrorCode.INTERNAL_SERVICE_UNAVAILABLE, null);

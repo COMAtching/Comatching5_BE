@@ -2,7 +2,14 @@ package com.comatching.gateway.filter;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -10,6 +17,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.web.reactive.function.client.ClientResponse;
@@ -17,6 +25,8 @@ import org.springframework.web.reactive.function.client.WebClient;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.test.scheduler.VirtualTimeScheduler;
 
 class ServiceOperationFilterTest {
 	private static final String CLOSED = """
@@ -67,5 +77,105 @@ class ServiceOperationFilterTest {
 		assertThat(forwarded).isFalse();
 		run("/api/chat/rooms", "chat-service", HttpStatus.OK, CLOSED.replace("false", "true"), forwarded);
 		assertThat(forwarded).isTrue();
+	}
+
+	private static final String OPEN = CLOSED.replace("false", "true");
+
+	private static ServiceOperationFilter gate(Supplier<Mono<ClientResponse>> owner) {
+		return new ServiceOperationFilter(WebClient.builder().exchangeFunction(request -> Mono.defer(owner)),
+			"http://owner.invalid", new ObjectMapper());
+	}
+
+	private static ClientResponse reply(HttpStatus status, String body) {
+		return ClientResponse.create(status).header("Content-Type", "application/json").body(body).build();
+	}
+
+	/** 통과하면 null, 막히면 게이트웨이가 돌려준 상태 코드다. */
+	private static HttpStatusCode request(ServiceOperationFilter gate) {
+		var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/rooms"));
+		gate.filter(exchange, next -> Mono.empty()).block();
+		return exchange.getResponse().getStatusCode();
+	}
+
+	@Test
+	void theStateIsReusedForOneSecondAndThenReadAgain() {
+		var clock = VirtualTimeScheduler.getOrSet();
+		try {
+			var calls = new AtomicInteger();
+			var body = new AtomicReference<>(OPEN);
+			var gate = gate(() -> {
+				calls.incrementAndGet();
+				return Mono.just(reply(HttpStatus.OK, body.get()));
+			});
+			assertThat(request(gate)).isNull();
+			body.set(CLOSED);
+			clock.advanceTimeBy(Duration.ofMillis(999));
+			assertThat(request(gate)).isNull();
+			assertThat(calls).hasValue(1);
+
+			clock.advanceTimeBy(Duration.ofMillis(1));
+			assertThat(request(gate)).isEqualTo(HttpStatus.CONFLICT);
+			assertThat(calls).hasValue(2);
+
+			body.set(OPEN);
+			clock.advanceTimeBy(Duration.ofSeconds(1));
+			assertThat(request(gate)).isNull();
+			assertThat(calls).hasValue(3);
+		} finally {
+			VirtualTimeScheduler.reset();
+		}
+	}
+
+	@Test
+	void simultaneousRequestsShareOneReadEvenWhenTheFirstClientDisconnects() {
+		var calls = new AtomicInteger();
+		var pending = Sinks.<ClientResponse>one();
+		var gate = gate(() -> {
+			calls.incrementAndGet();
+			return pending.asMono();
+		});
+		var forwarded = new AtomicInteger();
+		var requests = IntStream.range(0, 50).mapToObj(i -> gate.filter(
+			MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/rooms")),
+			next -> { forwarded.incrementAndGet(); return Mono.empty(); }).subscribe()).toList();
+		requests.get(0).dispose();
+		pending.tryEmitValue(reply(HttpStatus.OK, OPEN)).orThrow();
+		assertThat(calls).hasValue(1);
+		assertThat(forwarded).hasValue(49);
+	}
+
+	@Test
+	void failuresAreNeverReused() {
+		var replies = new ArrayDeque<>(List.of(
+			Mono.just(reply(HttpStatus.SERVICE_UNAVAILABLE, "")),
+			Mono.<ClientResponse>error(new IllegalStateException("connection refused")),
+			Mono.just(reply(HttpStatus.OK, "")),
+			Mono.just(reply(HttpStatus.OK, OPEN.replace("LOGIN", "CHAT"))),
+			Mono.just(reply(HttpStatus.OK, OPEN))));
+		var gate = gate(replies::poll);
+		for (int i = 0; i < 4; i++) assertThat(request(gate)).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+		assertThat(request(gate)).isNull();
+		assertThat(replies).isEmpty();
+	}
+
+	@Test
+	void anExpiredOpenStateIsNotUsedWhenTheOwnerStopsAnswering() {
+		var clock = VirtualTimeScheduler.getOrSet();
+		try {
+			var replies = new ArrayDeque<>(List.of(Mono.just(reply(HttpStatus.OK, OPEN)), Mono.<ClientResponse>never(),
+				Mono.just(reply(HttpStatus.OK, OPEN))));
+			var gate = gate(replies::poll);
+			assertThat(request(gate)).isNull();
+			clock.advanceTimeBy(Duration.ofSeconds(1));
+
+			var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/rooms"));
+			gate.filter(exchange, next -> Mono.empty()).subscribe();
+			assertThat(exchange.getResponse().getStatusCode()).isNull();
+			clock.advanceTimeBy(Duration.ofSeconds(2));
+			assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+			assertThat(request(gate)).isNull();
+		} finally {
+			VirtualTimeScheduler.reset();
+		}
 	}
 }
