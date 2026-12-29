@@ -123,7 +123,7 @@ public class MemberServiceImpl implements MemberService {
 	}
 
 	@Override
-	@Cacheable(CacheConfig.PARTICIPANT_COUNT)
+	@Cacheable(cacheNames = CacheConfig.PARTICIPANT_COUNT, sync = true)
 	public long getActiveUserCount() {
 		return memberRepository.countByRoleAndStatus(MemberRole.ROLE_USER, MemberStatus.ACTIVE);
 	}
