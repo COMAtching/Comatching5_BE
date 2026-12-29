@@ -92,7 +92,7 @@ class MemberServiceCacheTest {
 		CountDownLatch arrived = new CountDownLatch(requests);
 		CountDownLatch secondQuery = new CountDownLatch(2);
 		given(memberRepository.countByRoleAndStatus(MemberRole.ROLE_USER, MemberStatus.ACTIVE)).willAnswer(call -> {
-			arrived.await(5, TimeUnit.SECONDS);
+			assertThat(arrived.await(5, TimeUnit.SECONDS)).as("50개 요청이 모두 준비됨").isTrue();
 			// 요청이 겹쳐 조회하는 상태라면 이 사이에 두 번째 조회가 들어온다.
 			secondQuery.countDown();
 			secondQuery.await(300, TimeUnit.MILLISECONDS);
